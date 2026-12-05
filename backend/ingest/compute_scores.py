@@ -359,7 +359,7 @@ def upsert_score(engine, symbol: str, fscore, tscore, overall, rationale, as_of_
                     overall_score = excluded.overall_score,
                     verdict = excluded.verdict,
                     rationale = excluded.rationale,
-                    updated_at = now()
+                    updated_at = CURRENT_TIMESTAMP
                 """
             ),
             {

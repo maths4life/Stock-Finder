@@ -113,7 +113,7 @@ def upsert_snapshot(engine, symbol: str, snap: dict):
                     above_200dma = excluded.above_200dma,
                     golden_cross = excluded.golden_cross,
                     death_cross = excluded.death_cross,
-                    updated_at = now()
+                    updated_at = CURRENT_TIMESTAMP
                 """
             ),
             snap,

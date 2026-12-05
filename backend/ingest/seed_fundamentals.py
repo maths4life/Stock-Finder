@@ -400,7 +400,7 @@ UPSERT_FINANCIALS = text("""
         dividend_yield_pct = excluded.dividend_yield_pct,
         market_cap_cr = excluded.market_cap_cr,
         book_value = excluded.book_value,
-        updated_at = now()
+        updated_at = CURRENT_TIMESTAMP
 """)
 
 UPSERT_SHAREHOLDING = text("""
@@ -414,7 +414,7 @@ UPSERT_SHAREHOLDING = text("""
         fii_pct = excluded.fii_pct,
         dii_pct = excluded.dii_pct,
         public_pct = excluded.public_pct,
-        updated_at = now()
+        updated_at = CURRENT_TIMESTAMP
 """)
 
 

@@ -157,7 +157,7 @@ UPSERT_SHAREHOLDING = text(
         others_pct = excluded.others_pct,
         pledge_pct = excluded.pledge_pct,
         source = excluded.source,
-        updated_at = now()
+        updated_at = CURRENT_TIMESTAMP
     """
 )
 

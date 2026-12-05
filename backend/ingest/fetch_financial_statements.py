@@ -207,7 +207,7 @@ UPSERT_STATEMENT = text(
         debt_cr = excluded.debt_cr,
         free_cash_flow_cr = excluded.free_cash_flow_cr,
         source = 'yfinance',
-        updated_at = now()
+        updated_at = CURRENT_TIMESTAMP
     """
 )
 

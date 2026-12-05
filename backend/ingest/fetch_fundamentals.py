@@ -285,7 +285,7 @@ UPSERT_FINANCIALS = text("""
         market_cap_cr = excluded.market_cap_cr,
         book_value = excluded.book_value,
         source = 'yfinance',
-        updated_at = now()
+        updated_at = CURRENT_TIMESTAMP
 """)
 
 UPSERT_COMPANY_METADATA = text("""
