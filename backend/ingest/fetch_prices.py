@@ -32,7 +32,7 @@ changes for that:
     faster.
 """
 import argparse
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import yfinance as yf
@@ -113,6 +113,17 @@ def ensure_company_rows(engine):
         )
 
 
+def _parse_date(val) -> date | None:
+    """Normalize DB date values (str in SQLite/Turso, date/datetime in Postgres)."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    return date.fromisoformat(str(val)[:10])
+
+
 def get_price_date_ranges(engine, symbols: list) -> dict:
     """One batched query returning {symbol: (earliest_date, latest_date)}
     for every symbol that has at least one row already. Symbols with no
@@ -130,7 +141,10 @@ def get_price_date_ranges(engine, symbols: list) -> dict:
     ).bindparams(bindparam("symbols", expanding=True))
     with engine.connect() as conn:
         rows = conn.execute(query, {"symbols": symbols}).mappings().all()
-    return {row["symbol"]: (row["earliest_date"], row["latest_date"]) for row in rows}
+    return {
+        row["symbol"]: (_parse_date(row["earliest_date"]), _parse_date(row["latest_date"]))
+        for row in rows
+    }
 
 
 @retry(times=3, base_delay_seconds=2.0)
