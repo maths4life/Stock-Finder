@@ -19,6 +19,7 @@ directly and isn't part of that page.
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
@@ -53,8 +54,8 @@ def _insert_and_dedupe_articles(conn, articles: List[RawArticle], week_start: da
     everything in the window, not just this run's fresh fetch."""
     insert_stmt = text(
         """
-        insert into news_articles (provider, title, url, summary, published_at, dedup_key)
-        values (:provider, :title, :url, :summary, :published_at, :dedup_key)
+        insert into news_articles (id, provider, title, url, summary, published_at, dedup_key)
+        values (:id, :provider, :title, :url, :summary, :published_at, :dedup_key)
         on conflict (dedup_key) do nothing
         """
     )
@@ -62,6 +63,7 @@ def _insert_and_dedupe_articles(conn, articles: List[RawArticle], week_start: da
         conn.execute(
             insert_stmt,
             {
+                "id": str(uuid.uuid4()),
                 "provider": article.provider,
                 "title": article.title,
                 "url": article.url,
@@ -140,6 +142,7 @@ def refresh_weekly_intelligence(reference_date: Optional[date] = None) -> Dict:
                 article_sector_rows,
             )
 
+        major_events_expr = "cast(:major_events as jsonb)" if engine.dialect.name == "postgresql" else ":major_events"
         sectors_updated: List[str] = []
         for sector, articles in sector_articles.items():
             if not articles:
@@ -150,11 +153,11 @@ def refresh_weekly_intelligence(reference_date: Optional[date] = None) -> Dict:
 
             conn.execute(
                 text(
-                    """
+                    f"""
                     insert into weekly_sector_intelligence
                         (sector, week_start_date, week_end_date, outlook, summary, major_events, article_count, generated_at)
                     values
-                        (:sector, :week_start, :week_end, :outlook, :summary, cast(:major_events as jsonb), :article_count, :generated_at)
+                        (:sector, :week_start, :week_end, :outlook, :summary, {major_events_expr}, :article_count, :generated_at)
                     on conflict (sector, week_start_date) do update set
                         week_end_date = excluded.week_end_date,
                         outlook = excluded.outlook,

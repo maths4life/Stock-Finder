@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
+from sqlalchemy.pool import NullPool
 
 load_dotenv()
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -40,7 +41,7 @@ class LibsqlCursorWrapper:
             return self._cursor.execute(statement, clean_params)
         return self._cursor.execute(statement)
 
-    def executemany(self, statement, seq_of_parameters):
+    def executemany(self, statement, seq_of_parameters, chunk_size: int = 200):
         clean_seq = []
         for params in seq_of_parameters:
             if isinstance(params, (list, tuple)):
@@ -49,7 +50,12 @@ class LibsqlCursorWrapper:
                 clean_seq.append({k: self._clean_val(v) for k, v in params.items()})
             else:
                 clean_seq.append(params)
-        return self._cursor.executemany(statement, clean_seq)
+        if not clean_seq:
+            return None
+        result = None
+        for i in range(0, len(clean_seq), chunk_size):
+            result = self._cursor.executemany(statement, clean_seq[i : i + chunk_size])
+        return result
 
     def __iter__(self):
         return iter(self._cursor)
@@ -74,6 +80,21 @@ class LibsqlConnectionWrapper:
     def create_function(self, *args, **kwargs):
         pass
 
+    def rollback(self):
+        try:
+            self._conn.rollback()
+        except Exception as exc:
+            msg = str(exc).lower()
+            if any(token in msg for token in ("stream not found", "bad gateway", "502", "503", "504", "hrana")):
+                return
+            raise
+
+    def close(self):
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
     def __getattr__(self, name):
         return getattr(self._conn, name)
 
@@ -91,6 +112,7 @@ def create_app_engine():
         return create_engine(
             "sqlite://",
             creator=lambda: LibsqlConnectionWrapper(libsql.connect(target, auth_token=TURSO_AUTH_TOKEN)),
+            poolclass=NullPool,
         )
     elif DATABASE_URL:
         return create_engine(

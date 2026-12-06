@@ -12,6 +12,7 @@ import pandas as pd
 from sqlalchemy import text
 
 from ingest.db import get_engine
+from ingest.resilience import RunSummary, assert_healthy, retry
 from ingest.indicators import (
     compute_moving_averages,
     compute_rsi,
@@ -31,6 +32,7 @@ from ingest.indicators import (
 from ingest.universe import UNIVERSE
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def load_prices(engine, symbol: str) -> pd.DataFrame:
     query = text(
         """
@@ -82,6 +84,7 @@ def compute_snapshot(df: pd.DataFrame) -> dict | None:
     }
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def upsert_snapshot(engine, symbol: str, snap: dict):
     snap = {**snap, "symbol": symbol}
     with engine.begin() as conn:
@@ -122,15 +125,24 @@ def upsert_snapshot(engine, symbol: str, snap: dict):
 
 def main():
     engine = get_engine()
+    summary = RunSummary()
     for company in UNIVERSE:
         symbol = company["symbol"]
-        df = load_prices(engine, symbol)
-        snap = compute_snapshot(df)
-        if snap is None:
-            print(f"{symbol}: not enough price history yet, skipping.")
-            continue
-        upsert_snapshot(engine, symbol, snap)
-        print(f"{symbol}: technical snapshot updated.")
+        try:
+            df = load_prices(engine, symbol)
+            snap = compute_snapshot(df)
+            if snap is None:
+                print(f"{symbol}: not enough price history yet, skipping.")
+                summary.n_ok += 1
+                continue
+            upsert_snapshot(engine, symbol, snap)
+            summary.n_ok += 1
+            print(f"{symbol}: technical snapshot updated.")
+        except Exception as exc:
+            summary.n_failed += 1
+            summary.failed_keys.append(symbol)
+            print(f"{symbol}: FAILED technical snapshot: {exc}")
+    assert_healthy(summary, "compute_technicals")
 
 
 if __name__ == "__main__":

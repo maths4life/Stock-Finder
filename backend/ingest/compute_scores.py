@@ -17,6 +17,7 @@ from sqlalchemy import text
 
 from analysis.scoring_engine import compute_scores, verdict_for
 from ingest.db import get_engine
+from ingest.resilience import RunSummary, assert_healthy, retry
 # Milestone 5 / Module 8: no change needed here. UNIVERSE resolves through
 # ingest/universe.py's CSV-backed load_universe() instead of a hardcoded
 # list — this import is unchanged and transparently picked up the Module 8
@@ -29,6 +30,7 @@ from ingest.db import get_engine
 from ingest.universe import UNIVERSE
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def fetch_latest_fundamentals(engine, symbol: str) -> dict | None:
     query = text(
         """
@@ -46,6 +48,7 @@ def fetch_latest_fundamentals(engine, symbol: str) -> dict | None:
     return dict(row) if row else None
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def fetch_technicals(engine, symbol: str) -> dict | None:
     query = text(
         """
@@ -61,6 +64,7 @@ def fetch_technicals(engine, symbol: str) -> dict | None:
     return dict(row) if row else None
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def fetch_latest_volume(engine, symbol: str) -> int | None:
     query = text(
         """
@@ -75,6 +79,7 @@ def fetch_latest_volume(engine, symbol: str) -> int | None:
     return int(row["volume"]) if row and row["volume"] is not None else None
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def fetch_shareholding_snapshot(engine, symbol: str) -> dict:
     query = text(
         """
@@ -96,6 +101,7 @@ def fetch_shareholding_snapshot(engine, symbol: str) -> dict:
     }
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def fetch_sector_avg_pe(engine) -> dict[str, float]:
     """One query for the whole universe: average P/E per sector, used
     for the engine's sector-relative P/E metric. Computed here (not
@@ -127,25 +133,30 @@ def fetch_sector_avg_pe(engine) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def compute_sector_percentiles(engine) -> dict[str, dict]:
     """Returns {symbol: {sectorRoePercentile, sectorRocePercentile, sectorDePercentile}}.
     Only sectors with >= 3 active peers included. D/E percentile is inverted."""
     query = text(
         """
-        with universe as (
+        with latest_de as (
+            select symbol, debt_to_equity
+            from (
+                select symbol, debt_to_equity,
+                       row_number() over (partition by symbol order by fiscal_year_end desc nulls last) as rn
+                from financials_quarterly
+                where debt_to_equity is not null
+            ) sub
+            where rn = 1
+        ),
+        universe as (
             select c.symbol, c.sector,
                    f.roe_pct, f.roce_pct,
                    d.debt_to_equity
             from companies c
             join financials_quarterly f
                 on f.symbol = c.symbol and f.quarter = 'latest'
-            left join lateral (
-                select debt_to_equity
-                from financials_quarterly
-                where symbol = c.symbol and debt_to_equity is not null
-                order by fiscal_year_end desc nulls last
-                limit 1
-            ) d on true
+            left join latest_de d on d.symbol = c.symbol
             where c.is_active
         ),
         sector_counts as (
@@ -195,6 +206,7 @@ def compute_sector_percentiles(engine) -> dict[str, dict]:
     return result
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def fetch_fii_dii_trend(engine, symbol: str) -> dict | None:
     """Returns {fiiTrendPct, diiTrendPct} for one symbol, or None if < 2 quarters."""
     query = text(
@@ -221,6 +233,7 @@ def fetch_fii_dii_trend(engine, symbol: str) -> dict | None:
     return {"fiiTrendPct": fii_t, "diiTrendPct": dii_t}
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def compute_earnings_quality_for(engine, symbol: str) -> dict | None:
     """Fetches up to 8 quarters of net_profit_cr and free_cash_flow_cr and returns
     the quality dict expected by scoring_engine._score_earnings_quality."""
@@ -343,6 +356,7 @@ def build_rationale(symbol: str, f: dict | None, t: dict | None) -> str:
     return f"{symbol}: " + "; ".join(parts) + "."
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def upsert_score(engine, symbol: str, fscore, tscore, overall, rationale, as_of_date):
     if fscore is None and tscore is None:
         return
@@ -381,54 +395,63 @@ def main():
     # Sprint 3: pre-compute universe-wide sector percentile ranks (one query)
     sector_pct_by_symbol = compute_sector_percentiles(engine)
 
+    summary = RunSummary()
     for company in UNIVERSE:
         symbol = company["symbol"]
-        f = fetch_latest_fundamentals(engine, symbol)
-        t = fetch_technicals(engine, symbol)
-        sh = fetch_shareholding_snapshot(engine, symbol)
-        promoter_pct = sh.get("promoter_pct")
-        pledge_pct = sh.get("pledge_pct")
-        fii_pct = sh.get("fii_pct")
-        dii_pct = sh.get("dii_pct")
-        latest_volume = fetch_latest_volume(engine, symbol)
-        sec_name = sector_by_symbol.get(symbol)
-        sector_avg_pe = sector_avg_pe_by_sector.get(sec_name)
-        # Sprint 3: per-symbol new inputs
-        fii_dii = fetch_fii_dii_trend(engine, symbol)
-        eq = compute_earnings_quality_for(engine, symbol)
-        sector_pct = sector_pct_by_symbol.get(symbol)
+        try:
+            f = fetch_latest_fundamentals(engine, symbol)
+            t = fetch_technicals(engine, symbol)
+            sh = fetch_shareholding_snapshot(engine, symbol)
+            promoter_pct = sh.get("promoter_pct")
+            pledge_pct = sh.get("pledge_pct")
+            fii_pct = sh.get("fii_pct")
+            dii_pct = sh.get("dii_pct")
+            latest_volume = fetch_latest_volume(engine, symbol)
+            sec_name = sector_by_symbol.get(symbol)
+            sector_avg_pe = sector_avg_pe_by_sector.get(sec_name)
+            # Sprint 3: per-symbol new inputs
+            fii_dii = fetch_fii_dii_trend(engine, symbol)
+            eq = compute_earnings_quality_for(engine, symbol)
+            sector_pct = sector_pct_by_symbol.get(symbol)
 
-        metrics = build_metrics(
-            f, t, promoter_pct, latest_volume, sector_avg_pe,
-            fii_dii_trend=fii_dii,
-            earnings_quality=eq,
-            sector_percentiles=sector_pct,
-            sector=sec_name,
-            pledge_pct=pledge_pct,
-            fii_pct=fii_pct,
-            dii_pct=dii_pct,
-        )
-        result = compute_scores(metrics)
-        rationale = build_rationale(symbol, f, t)
+            metrics = build_metrics(
+                f, t, promoter_pct, latest_volume, sector_avg_pe,
+                fii_dii_trend=fii_dii,
+                earnings_quality=eq,
+                sector_percentiles=sector_pct,
+                sector=sec_name,
+                pledge_pct=pledge_pct,
+                fii_pct=fii_pct,
+                dii_pct=dii_pct,
+            )
+            result = compute_scores(metrics)
+            rationale = build_rationale(symbol, f, t)
 
-        # Freshness safety net (see HANDOFF.md's production-safety review):
-        # a score's as_of_date must reflect how current the data behind it
-        # actually is, not the date it happened to be recomputed. Anchored
-        # to technical_snapshot.as_of_date -- already the honest "latest
-        # trading date this symbol's prices actually reflect" (set by
-        # compute_technicals.py from the newest row in prices_daily, not
-        # from today's date) -- since price/technical staleness is the
-        # fastest-moving and most consequential freshness signal here. A
-        # company whose price fetch has been silently failing for weeks
-        # now surfaces that honestly instead of getting a fresh-looking
-        # as_of_date every run regardless of its underlying data's age.
-        # Falls back to today only when there's no technical snapshot at
-        # all yet (a brand-new company still building up price history) --
-        # no worse than the previous behavior for that narrow case.
-        as_of_date = (t or {}).get("as_of_date") or datetime.date.today()
+            # Freshness safety net (see HANDOFF.md's production-safety review):
+            # a score's as_of_date must reflect how current the data behind it
+            # actually is, not the date it happened to be recomputed. Anchored
+            # to technical_snapshot.as_of_date -- already the honest "latest
+            # trading date this symbol's prices actually reflect" (set by
+            # compute_technicals.py from the newest row in prices_daily, not
+            # from today's date) -- since price/technical staleness is the
+            # fastest-moving and most consequential freshness signal here. A
+            # company whose price fetch has been silently failing for weeks
+            # now surfaces that honestly instead of getting a fresh-looking
+            # as_of_date every run regardless of its underlying data's age.
+            # Falls back to today only when there's no technical snapshot at
+            # all yet (a brand-new company still building up price history) --
+            # no worse than the previous behavior for that narrow case.
+            as_of_date = (t or {}).get("as_of_date") or datetime.date.today()
 
-        upsert_score(engine, symbol, result["fundamentalScore"], result["technicalScore"], result["overallScore"], rationale, as_of_date)
-        print(f"{symbol}: fundamental={result['fundamentalScore']} technical={result['technicalScore']} overall={result['overallScore']} (as_of={as_of_date}) -> {rationale}")
+            upsert_score(engine, symbol, result["fundamentalScore"], result["technicalScore"], result["overallScore"], rationale, as_of_date)
+            summary.n_ok += 1
+            print(f"{symbol}: fundamental={result['fundamentalScore']} technical={result['technicalScore']} overall={result['overallScore']} (as_of={as_of_date}) -> {rationale}")
+        except Exception as exc:
+            summary.n_failed += 1
+            summary.failed_keys.append(symbol)
+            print(f"{symbol}: FAILED score computation: {exc}")
+
+    assert_healthy(summary, "compute_scores")
 
 
 

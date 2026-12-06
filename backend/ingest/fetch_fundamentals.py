@@ -296,16 +296,19 @@ UPSERT_COMPANY_METADATA = text("""
 """)
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def upsert_financials(engine, row: dict):
     with engine.begin() as conn:
         conn.execute(UPSERT_FINANCIALS, row)
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def upsert_company_metadata(engine, symbol: str, meta: dict):
     with engine.begin() as conn:
         conn.execute(UPSERT_COMPANY_METADATA, {**meta, "symbol": symbol})
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def upsert_shareholding(engine, row: dict):
     with engine.begin() as conn:
         conn.execute(UPSERT_SHAREHOLDING, row)
@@ -348,6 +351,7 @@ def main():
     companies = UNIVERSE[: args.limit] if args.limit else UNIVERSE
 
     counts = {"ok": 0, "roce": 0, "shareholding": 0, "metadata": 0}
+    db_failed_keys = []
 
     def handle_result(company, result, error):
         symbol = company["symbol"]
@@ -356,30 +360,38 @@ def main():
             return
 
         fin_row = result["fin_row"]
-        if engine:
-            upsert_financials(engine, fin_row)
-        counts["ok"] += 1
-        if result["roce_pct"] is not None:
-            counts["roce"] += 1
-        print(f"[{symbol}] pe={fin_row['pe']} roe={fin_row['roe_pct']} roce={fin_row['roce_pct']} "
-              f"d/e={fin_row['debt_to_equity']} rev_growth={fin_row['revenue_growth_pct']}")
-
-        if result["meta"] is not None:
+        try:
             if engine:
-                upsert_company_metadata(engine, symbol, result["meta"])
-            counts["metadata"] += 1
+                upsert_financials(engine, fin_row)
+            counts["ok"] += 1
+            if result["roce_pct"] is not None:
+                counts["roce"] += 1
+            print(f"[{symbol}] pe={fin_row['pe']} roe={fin_row['roe_pct']} roce={fin_row['roce_pct']} "
+                  f"d/e={fin_row['debt_to_equity']} rev_growth={fin_row['revenue_growth_pct']}")
 
-        if not args.skip_shareholding:
-            sh_row = _shareholding_from_yfinance(symbol, company["yahoo_ticker"], info=result["info"])
-            if sh_row is not None:
-                sh_row["symbol"] = symbol
-                sh_row["quarter"] = fiscal_quarter_label(sh_row["period_end"])
+            if result["meta"] is not None:
                 if engine:
-                    upsert_shareholding(engine, sh_row)
-                counts["shareholding"] += 1
+                    upsert_company_metadata(engine, symbol, result["meta"])
+                counts["metadata"] += 1
+
+            if not args.skip_shareholding:
+                sh_row = _shareholding_from_yfinance(symbol, company["yahoo_ticker"], info=result["info"])
+                if sh_row is not None:
+                    sh_row["symbol"] = symbol
+                    sh_row["quarter"] = fiscal_quarter_label(sh_row["period_end"])
+                    if engine:
+                        upsert_shareholding(engine, sh_row)
+                    counts["shareholding"] += 1
+        except Exception as exc:
+            print(f"[{symbol}] DB WRITE FAILED: {exc}")
+            db_failed_keys.append(symbol)
 
     runner = ConcurrentRunner(max_workers=args.workers, delay_seconds=1.5)
     summary = runner.run(companies, _fetch_one, handle_result, key=lambda c: c["symbol"])
+    if db_failed_keys:
+        summary.n_ok = max(0, summary.n_ok - len(db_failed_keys))
+        summary.n_failed += len(db_failed_keys)
+        summary.failed_keys.extend(db_failed_keys)
 
     print()
     print("fetch_fundamentals summary")

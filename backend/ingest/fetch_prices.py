@@ -64,7 +64,7 @@ def ensure_company_rows(engine):
         )
         for c in UNIVERSE
     ]
-    try:
+    if engine.dialect.name == "postgresql":
         raw_conn = engine.raw_connection()
         try:
             from psycopg2.extras import execute_values
@@ -90,27 +90,24 @@ def ensure_company_rows(engine):
             return
         finally:
             raw_conn.close()
-    except Exception:
-        pass
 
-    with engine.begin() as conn:
-        conn.execute(
-            text(
-                """
-                insert into companies (symbol, yahoo_ticker, exchange, name, sector, industry, index_membership, is_active)
-                values (:symbol, :yahoo_ticker, :exchange, :name, :sector, :industry, :index_membership, :is_active)
-                on conflict (symbol) do update set
-                    yahoo_ticker = excluded.yahoo_ticker,
-                    exchange = excluded.exchange,
-                    name = excluded.name,
-                    sector = excluded.sector,
-                    industry = excluded.industry,
-                    index_membership = excluded.index_membership,
-                    is_active = excluded.is_active
-                """
-            ),
-            list(UNIVERSE),
-        )
+    stmt = text(
+        """
+        insert into companies (symbol, yahoo_ticker, exchange, name, sector, industry, index_membership, is_active)
+        values (:symbol, :yahoo_ticker, :exchange, :name, :sector, :industry, :index_membership, :is_active)
+        on conflict (symbol) do update set
+            yahoo_ticker = excluded.yahoo_ticker,
+            exchange = excluded.exchange,
+            name = excluded.name,
+            sector = excluded.sector,
+            industry = excluded.industry,
+            index_membership = excluded.index_membership,
+            is_active = excluded.is_active
+        """
+    )
+    universe_rows = list(UNIVERSE)
+    for i in range(0, len(universe_rows), 200):
+        _exec_batch_with_retry(engine, stmt, universe_rows[i : i + 200])
 
 
 def _parse_date(val) -> date | None:
@@ -185,6 +182,26 @@ def fetch_one(yahoo_ticker: str, start: date | None = None) -> pd.DataFrame | No
     return df
 
 
+@retry(times=4, base_delay_seconds=2.0)
+def _exec_batch_with_retry(engine, stmt, batch: list[dict]):
+    with engine.begin() as conn:
+        conn.execute(stmt, batch)
+
+
+_UPSERT_PRICE_STMT = text(
+    """
+    insert into prices_daily (symbol, date, open, high, low, close, volume)
+    values (:symbol, :date, :open, :high, :low, :close, :volume)
+    on conflict (symbol, date) do update set
+        open = excluded.open,
+        high = excluded.high,
+        low = excluded.low,
+        close = excluded.close,
+        volume = excluded.volume
+    """
+)
+
+
 def upsert_prices(engine, symbol: str, df: pd.DataFrame):
     if df is None or df.empty:
         return
@@ -204,7 +221,7 @@ def upsert_prices(engine, symbol: str, df: pd.DataFrame):
         return
 
     # High-throughput batch insert via psycopg2 execute_values (single round trip)
-    try:
+    if engine.dialect.name == "postgresql":
         raw_conn = engine.raw_connection()
         try:
             from psycopg2.extras import execute_values
@@ -228,36 +245,21 @@ def upsert_prices(engine, symbol: str, df: pd.DataFrame):
             return
         finally:
             raw_conn.close()
-    except Exception:
-        pass
 
-    with engine.begin() as conn:
-        conn.execute(
-            text(
-                """
-                insert into prices_daily (symbol, date, open, high, low, close, volume)
-                values (:symbol, :date, :open, :high, :low, :close, :volume)
-                on conflict (symbol, date) do update set
-                    open = excluded.open,
-                    high = excluded.high,
-                    low = excluded.low,
-                    close = excluded.close,
-                    volume = excluded.volume
-                """
-            ),
-            [
-                {
-                    "symbol": r[0],
-                    "date": r[1],
-                    "open": r[2],
-                    "high": r[3],
-                    "low": r[4],
-                    "close": r[5],
-                    "volume": r[6],
-                }
-                for r in rows
-            ],
-        )
+    param_dicts = [
+        {
+            "symbol": r[0],
+            "date": r[1],
+            "open": r[2],
+            "high": r[3],
+            "low": r[4],
+            "close": r[5],
+            "volume": r[6],
+        }
+        for r in rows
+    ]
+    for i in range(0, len(param_dicts), 200):
+        _exec_batch_with_retry(engine, _UPSERT_PRICE_STMT, param_dicts[i : i + 200])
 
 
 def main():
@@ -313,6 +315,8 @@ def main():
         df = fetch_one(company["yahoo_ticker"], start=start)
         return df, start
 
+    db_failed_keys = []
+
     def handle_result(item, result, error):
         company, start, mode = item
         symbol = company["symbol"]
@@ -324,12 +328,21 @@ def main():
             print(f"[{symbol}] no new data ({mode})")
             counts["no_data"] += 1
             return
-        upsert_prices(engine, symbol, df)
+        try:
+            upsert_prices(engine, symbol, df)
+        except Exception as exc:
+            print(f"[{symbol}] DB WRITE FAILED ({mode}): {exc}")
+            db_failed_keys.append(symbol)
+            return
         print(f"[{symbol}] wrote {len(df)} row(s) ({mode})")
         counts["full_backfill" if start is None else "incremental"] += 1
 
     runner = ConcurrentRunner(max_workers=args.workers, delay_seconds=1.5)
     summary = runner.run(to_fetch, do_fetch, handle_result, key=lambda item: item[0]["symbol"])
+    if db_failed_keys:
+        summary.n_ok = max(0, summary.n_ok - len(db_failed_keys))
+        summary.n_failed += len(db_failed_keys)
+        summary.failed_keys.extend(db_failed_keys)
 
     print()
     print("fetch_prices summary")

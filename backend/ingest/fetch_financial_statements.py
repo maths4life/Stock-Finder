@@ -212,12 +212,12 @@ UPSERT_STATEMENT = text(
 )
 
 
+@retry(times=3, base_delay_seconds=2.0)
 def upsert_rows(engine, rows: list[dict]):
     if not rows:
         return
     with engine.begin() as conn:
-        for row in rows:
-            conn.execute(UPSERT_STATEMENT, row)
+        conn.execute(UPSERT_STATEMENT, rows)
 
 
 @retry(times=3, base_delay_seconds=2.0, exceptions=(Exception,))
@@ -256,6 +256,8 @@ def main():
 
     runner = ConcurrentRunner(max_workers=args.workers, delay_seconds=1.5)
 
+    db_failed_keys = []
+
     def handle_result(company, result, error):
         symbol = company["symbol"]
         if error is not None:
@@ -263,12 +265,21 @@ def main():
             return
         _, rows = result
         if engine is not None:
-            upsert_rows(engine, rows)
+            try:
+                upsert_rows(engine, rows)
+            except Exception as exc:
+                logger.info("[%s] DB WRITE FAILED: %s", symbol, exc)
+                db_failed_keys.append(symbol)
+                return
         n_q = sum(1 for r in rows if r["period_type"] == "quarterly")
         n_a = sum(1 for r in rows if r["period_type"] == "annual")
         logger.info("[%s] wrote %d quarterly + %d annual periods", symbol, n_q, n_a)
 
     summary = runner.run(companies, lambda c: _fetch_one(c, period_types), handle_result)
+    if db_failed_keys:
+        summary.n_ok = max(0, summary.n_ok - len(db_failed_keys))
+        summary.n_failed += len(db_failed_keys)
+        summary.failed_keys.extend(db_failed_keys)
 
     logger.info("")
     logger.info("fetch_financial_statements summary")
