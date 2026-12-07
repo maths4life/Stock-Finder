@@ -62,7 +62,7 @@ import logging
 import pandas as pd
 from sqlalchemy import text
 
-from ingest.db import get_engine
+from ingest.db import get_engine, multi_row_upsert
 from ingest.fiscal import fiscal_label as _fiscal_label
 from ingest.resilience import ConcurrentRunner, assert_healthy, retry
 
@@ -212,12 +212,28 @@ UPSERT_STATEMENT = text(
 )
 
 
+_STMT_COLUMNS = (
+    "symbol", "period_type", "period_end", "period_label", "revenue_cr",
+    "net_profit_cr", "eps", "ebitda_cr", "ebitda_margin_pct",
+    "operating_margin_pct", "cash_cr", "debt_cr", "free_cash_flow_cr", "source",
+)
+_STMT_UPDATE_COLS = _STMT_COLUMNS[3:]
+
+
 @retry(times=3, base_delay_seconds=2.0)
 def upsert_rows(engine, rows: list[dict]):
     if not rows:
         return
-    with engine.begin() as conn:
-        conn.execute(UPSERT_STATEMENT, rows)
+    multi_row_upsert(
+        engine,
+        table="financial_statements",
+        columns=_STMT_COLUMNS,
+        rows=[{**r, "source": r.get("source", "yfinance")} for r in rows],
+        conflict_cols=("symbol", "period_type", "period_end"),
+        update_cols=_STMT_UPDATE_COLS,
+        extra_update_sets=("updated_at = CURRENT_TIMESTAMP",),
+        chunk_size=50,
+    )
 
 
 @retry(times=3, base_delay_seconds=2.0, exceptions=(Exception,))
@@ -238,7 +254,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--limit", type=int, default=None, help="Only process the first N universe companies")
     parser.add_argument("--dry-run", action="store_true", help="Fetch and parse but skip DB writes")
-    parser.add_argument("--workers", type=int, default=4, help="Concurrent fetch workers (default 4 — be polite to Yahoo's unofficial endpoint)")
+    parser.add_argument("--workers", type=int, default=6, help="Concurrent fetch workers (default 6 — be polite to Yahoo's unofficial endpoint)")
     parser.add_argument(
         "--periods-only",
         choices=["quarterly", "annual"],
@@ -254,9 +270,28 @@ def main():
     period_types = [args.periods_only] if args.periods_only else ["quarterly", "annual"]
     engine = None if args.dry_run else get_engine()
 
-    runner = ConcurrentRunner(max_workers=args.workers, delay_seconds=1.5)
+    runner = ConcurrentRunner(max_workers=args.workers, delay_seconds=0.8)
 
     db_failed_keys = []
+    row_buffer: list[dict] = []
+
+    def flush_stmt_buffer():
+        if not engine or not row_buffer:
+            row_buffer.clear()
+            return
+        try:
+            upsert_rows(engine, row_buffer)
+        except Exception as exc:
+            logger.info("[BATCH] DB WRITE FAILED (%d rows): %s", len(row_buffer), exc)
+            seen_syms = sorted({r["symbol"] for r in row_buffer})
+            for sym in seen_syms:
+                sym_rows = [r for r in row_buffer if r["symbol"] == sym]
+                try:
+                    upsert_rows(engine, sym_rows)
+                except Exception as sym_exc:
+                    logger.info("[%s] DB WRITE FAILED: %s", sym, sym_exc)
+                    db_failed_keys.append(sym)
+        row_buffer.clear()
 
     def handle_result(company, result, error):
         symbol = company["symbol"]
@@ -265,17 +300,15 @@ def main():
             return
         _, rows = result
         if engine is not None:
-            try:
-                upsert_rows(engine, rows)
-            except Exception as exc:
-                logger.info("[%s] DB WRITE FAILED: %s", symbol, exc)
-                db_failed_keys.append(symbol)
-                return
+            row_buffer.extend(rows)
+            if len(row_buffer) >= 150:
+                flush_stmt_buffer()
         n_q = sum(1 for r in rows if r["period_type"] == "quarterly")
         n_a = sum(1 for r in rows if r["period_type"] == "annual")
-        logger.info("[%s] wrote %d quarterly + %d annual periods", symbol, n_q, n_a)
+        logger.info("[%s] queued %d quarterly + %d annual periods", symbol, n_q, n_a)
 
     summary = runner.run(companies, lambda c: _fetch_one(c, period_types), handle_result)
+    flush_stmt_buffer()
     if db_failed_keys:
         summary.n_ok = max(0, summary.n_ok - len(db_failed_keys))
         summary.n_failed += len(db_failed_keys)

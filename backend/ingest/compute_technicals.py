@@ -8,10 +8,12 @@ without needing to re-fetch anything.
 Usage:
     python -m ingest.compute_technicals
 """
-import pandas as pd
-from sqlalchemy import text
+from collections import defaultdict
 
-from ingest.db import get_engine
+import pandas as pd
+from sqlalchemy import bindparam, text
+
+from ingest.db import get_engine, multi_row_upsert
 from ingest.resilience import RunSummary, assert_healthy, retry
 from ingest.indicators import (
     compute_moving_averages,
@@ -32,6 +34,9 @@ from ingest.indicators import (
 from ingest.universe import UNIVERSE
 
 
+_PRICE_RENAME = {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+
+
 @retry(times=3, base_delay_seconds=2.0)
 def load_prices(engine, symbol: str) -> pd.DataFrame:
     query = text(
@@ -44,11 +49,36 @@ def load_prices(engine, symbol: str) -> pd.DataFrame:
     )
     with engine.connect() as conn:
         df = pd.read_sql(query, conn, params={"symbol": symbol})
-    df.rename(
-        columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"},
-        inplace=True,
-    )
+    df.rename(columns=_PRICE_RENAME, inplace=True)
     return df
+
+
+@retry(times=3, base_delay_seconds=2.0)
+def load_prices_batch(engine, symbols: list[str]) -> dict[str, pd.DataFrame]:
+    if not symbols:
+        return {}
+    query = text(
+        """
+        select symbol, date, open, high, low, close, volume
+        from prices_daily
+        where symbol in :symbols
+        order by symbol asc, date asc
+        """
+    ).bindparams(bindparam("symbols", expanding=True))
+    with engine.connect() as conn:
+        rows = conn.execute(query, {"symbols": symbols}).mappings().all()
+
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        grouped[row["symbol"]].append({
+            "date": row["date"],
+            "Open": row["open"],
+            "High": row["high"],
+            "Low": row["low"],
+            "Close": row["close"],
+            "Volume": row["volume"],
+        })
+    return {sym: pd.DataFrame(recs) for sym, recs in grouped.items()}
 
 
 def compute_snapshot(df: pd.DataFrame) -> dict | None:
@@ -84,64 +114,72 @@ def compute_snapshot(df: pd.DataFrame) -> dict | None:
     }
 
 
+_SNAPSHOT_COLUMNS = (
+    "symbol", "as_of_date", "close", "change_pct", "rsi_14",
+    "ma20", "ma50", "ma200", "vwap", "high_52w", "low_52w",
+    "avg_volume_20", "above_50dma", "above_200dma", "golden_cross", "death_cross",
+)
+_SNAPSHOT_UPDATE_COLS = _SNAPSHOT_COLUMNS[1:]
+
+
+def upsert_snapshots_batch(engine, snaps: list[dict]):
+    multi_row_upsert(
+        engine,
+        table="technical_snapshot",
+        columns=_SNAPSHOT_COLUMNS,
+        rows=snaps,
+        conflict_cols=("symbol",),
+        update_cols=_SNAPSHOT_UPDATE_COLS,
+        extra_update_sets=("updated_at = CURRENT_TIMESTAMP",),
+        chunk_size=50,
+    )
+
+
 @retry(times=3, base_delay_seconds=2.0)
 def upsert_snapshot(engine, symbol: str, snap: dict):
-    snap = {**snap, "symbol": symbol}
-    with engine.begin() as conn:
-        conn.execute(
-            text(
-                """
-                insert into technical_snapshot (
-                    symbol, as_of_date, close, change_pct, rsi_14,
-                    ma20, ma50, ma200, vwap, high_52w, low_52w,
-                    avg_volume_20, above_50dma, above_200dma, golden_cross, death_cross
-                ) values (
-                    :symbol, :as_of_date, :close, :change_pct, :rsi_14,
-                    :ma20, :ma50, :ma200, :vwap, :high_52w, :low_52w,
-                    :avg_volume_20, :above_50dma, :above_200dma, :golden_cross, :death_cross
-                )
-                on conflict (symbol) do update set
-                    as_of_date = excluded.as_of_date,
-                    close = excluded.close,
-                    change_pct = excluded.change_pct,
-                    rsi_14 = excluded.rsi_14,
-                    ma20 = excluded.ma20,
-                    ma50 = excluded.ma50,
-                    ma200 = excluded.ma200,
-                    vwap = excluded.vwap,
-                    high_52w = excluded.high_52w,
-                    low_52w = excluded.low_52w,
-                    avg_volume_20 = excluded.avg_volume_20,
-                    above_50dma = excluded.above_50dma,
-                    above_200dma = excluded.above_200dma,
-                    golden_cross = excluded.golden_cross,
-                    death_cross = excluded.death_cross,
-                    updated_at = CURRENT_TIMESTAMP
-                """
-            ),
-            snap,
-        )
+    upsert_snapshots_batch(engine, [{**snap, "symbol": symbol}])
 
 
 def main():
     engine = get_engine()
     summary = RunSummary()
-    for company in UNIVERSE:
-        symbol = company["symbol"]
+    batch_size = 20
+    for start in range(0, len(UNIVERSE), batch_size):
+        chunk = UNIVERSE[start : start + batch_size]
+        symbols = [c["symbol"] for c in chunk]
         try:
-            df = load_prices(engine, symbol)
-            snap = compute_snapshot(df)
-            if snap is None:
-                print(f"{symbol}: not enough price history yet, skipping.")
-                summary.n_ok += 1
-                continue
-            upsert_snapshot(engine, symbol, snap)
-            summary.n_ok += 1
-            print(f"{symbol}: technical snapshot updated.")
+            prices_by_sym = load_prices_batch(engine, symbols)
         except Exception as exc:
-            summary.n_failed += 1
-            summary.failed_keys.append(symbol)
-            print(f"{symbol}: FAILED technical snapshot: {exc}")
+            print(f"Batch load failed ({symbols[0]}..{symbols[-1]}): {exc}", flush=True)
+            summary.n_failed += len(symbols)
+            summary.failed_keys.extend(symbols)
+            continue
+
+        snap_rows: list[dict] = []
+        for symbol in symbols:
+            try:
+                df = prices_by_sym.get(symbol, pd.DataFrame())
+                snap = compute_snapshot(df)
+                if snap is None:
+                    print(f"{symbol}: not enough price history yet, skipping.", flush=True)
+                    summary.n_ok += 1
+                    continue
+                snap_rows.append({**snap, "symbol": symbol})
+            except Exception as exc:
+                summary.n_failed += 1
+                summary.failed_keys.append(symbol)
+                print(f"{symbol}: FAILED compute_snapshot: {exc}", flush=True)
+
+        if snap_rows:
+            try:
+                upsert_snapshots_batch(engine, snap_rows)
+                summary.n_ok += len(snap_rows)
+                print(f"[{symbols[0]}..{symbols[-1]}] updated {len(snap_rows)} technical snapshots.", flush=True)
+            except Exception as exc:
+                summary.n_failed += len(snap_rows)
+                summary.failed_keys.extend(r["symbol"] for r in snap_rows)
+                print(f"[{symbols[0]}..{symbols[-1]}] FAILED batch upsert: {exc}", flush=True)
+
     assert_healthy(summary, "compute_technicals")
 
 

@@ -32,14 +32,15 @@ changes for that:
     faster.
 """
 import argparse
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 
 import pandas as pd
 import yfinance as yf
 from sqlalchemy import bindparam, text
 
-from ingest.db import get_engine
-from ingest.resilience import ConcurrentRunner, assert_healthy, retry
+from ingest.db import get_engine, multi_row_upsert
+from ingest.resilience import RunSummary, assert_healthy, retry
 from ingest.universe import UNIVERSE
 
 HISTORY_PERIOD = "max"   # Full historical price history from inception/1996 to date
@@ -91,23 +92,16 @@ def ensure_company_rows(engine):
         finally:
             raw_conn.close()
 
-    stmt = text(
-        """
-        insert into companies (symbol, yahoo_ticker, exchange, name, sector, industry, index_membership, is_active)
-        values (:symbol, :yahoo_ticker, :exchange, :name, :sector, :industry, :index_membership, :is_active)
-        on conflict (symbol) do update set
-            yahoo_ticker = excluded.yahoo_ticker,
-            exchange = excluded.exchange,
-            name = excluded.name,
-            sector = excluded.sector,
-            industry = excluded.industry,
-            index_membership = excluded.index_membership,
-            is_active = excluded.is_active
-        """
+    cols = ("symbol", "yahoo_ticker", "exchange", "name", "sector", "industry", "index_membership", "is_active")
+    multi_row_upsert(
+        engine,
+        table="companies",
+        columns=cols,
+        rows=UNIVERSE,
+        conflict_cols=("symbol",),
+        update_cols=("yahoo_ticker", "exchange", "name", "sector", "industry", "index_membership", "is_active"),
+        chunk_size=100,
     )
-    universe_rows = list(UNIVERSE)
-    for i in range(0, len(universe_rows), 200):
-        _exec_batch_with_retry(engine, stmt, universe_rows[i : i + 200])
 
 
 def _parse_date(val) -> date | None:
@@ -144,6 +138,26 @@ def get_price_date_ranges(engine, symbols: list) -> dict:
     }
 
 
+def _clean_downloaded_df(df: pd.DataFrame | None) -> pd.DataFrame | None:
+    if df is None or df.empty:
+        return None
+    clean = df.dropna(how="all").copy()
+    if clean.empty:
+        return None
+    if isinstance(clean.columns, pd.MultiIndex):
+        clean.columns = [c[0] if isinstance(c, tuple) else c for c in clean.columns]
+    clean = clean.reset_index()
+    clean.rename(columns={"Date": "date"}, inplace=True)
+    if "date" not in clean.columns:
+        return None
+    clean["date"] = pd.to_datetime(clean["date"]).dt.date
+    required = [c for c in ("Open", "High", "Low", "Close", "Volume") if c in clean.columns]
+    if len(required) < 5:
+        return None
+    clean = clean.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+    return clean if not clean.empty else None
+
+
 @retry(times=3, base_delay_seconds=2.0)
 def fetch_one(yahoo_ticker: str, start: date | None = None) -> pd.DataFrame | None:
     """Fetch OHLCV for one ticker. If `start` is given, requests only
@@ -157,6 +171,7 @@ def fetch_one(yahoo_ticker: str, start: date | None = None) -> pd.DataFrame | No
             interval="1d",
             auto_adjust=False,
             progress=False,
+            timeout=20,
         )
     else:
         df = yf.download(
@@ -165,63 +180,87 @@ def fetch_one(yahoo_ticker: str, start: date | None = None) -> pd.DataFrame | No
             interval="1d",
             auto_adjust=False,
             progress=False,
+            timeout=25,
         )
-    if df.empty:
-        return None
-
-    # yfinance sometimes returns MultiIndex columns for a single ticker.
-    df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-    df = df.reset_index()
-    df.rename(columns={"Date": "date"}, inplace=True)
-    df["date"] = pd.to_datetime(df["date"]).dt.date
-
-    # Same bug fix as the original Streamlit project: Yahoo can return a
-    # trailing row with NaN OHLCV for an in-progress period. Drop it so we
-    # never write nulls into the price history.
-    df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-    return df
+    return _clean_downloaded_df(df)
 
 
-@retry(times=4, base_delay_seconds=2.0)
-def _exec_batch_with_retry(engine, stmt, batch: list[dict]):
-    with engine.begin() as conn:
-        conn.execute(stmt, batch)
+@retry(times=2, base_delay_seconds=2.0)
+def _download_batch(yahoo_tickers: list[str], start: date | None = None) -> dict[str, pd.DataFrame | None]:
+    """Batch-download OHLCV for up to ~35 tickers in a single yfinance call."""
+    if not yahoo_tickers:
+        return {}
+    if len(yahoo_tickers) == 1:
+        t = yahoo_tickers[0]
+        return {t: fetch_one(t, start=start)}
+
+    if start is not None:
+        data = yf.download(
+            yahoo_tickers,
+            start=start.isoformat(),
+            interval="1d",
+            auto_adjust=False,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+            timeout=20,
+        )
+    else:
+        data = yf.download(
+            yahoo_tickers,
+            period=HISTORY_PERIOD,
+            interval="1d",
+            auto_adjust=False,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+            timeout=25,
+        )
+
+    out: dict[str, pd.DataFrame | None] = {}
+    if data is None or data.empty:
+        return {t: None for t in yahoo_tickers}
+
+    if isinstance(data.columns, pd.MultiIndex):
+        top_level = set(data.columns.get_level_values(0))
+        for t in yahoo_tickers:
+            out[t] = _clean_downloaded_df(data[t]) if t in top_level else None
+    else:
+        cleaned = _clean_downloaded_df(data)
+        for t in yahoo_tickers:
+            out[t] = cleaned if t == yahoo_tickers[0] else None
+    return out
 
 
-_UPSERT_PRICE_STMT = text(
-    """
-    insert into prices_daily (symbol, date, open, high, low, close, volume)
-    values (:symbol, :date, :open, :high, :low, :close, :volume)
-    on conflict (symbol, date) do update set
-        open = excluded.open,
-        high = excluded.high,
-        low = excluded.low,
-        close = excluded.close,
-        volume = excluded.volume
-    """
-)
+_PRICE_COLUMNS = ("symbol", "date", "open", "high", "low", "close", "volume")
+_PRICE_UPDATE_COLS = ("open", "high", "low", "close", "volume")
 
 
-def upsert_prices(engine, symbol: str, df: pd.DataFrame):
+def _df_to_price_dicts(symbol: str, df: pd.DataFrame | None) -> list[dict]:
     if df is None or df.empty:
-        return
-    rows = [
-        (
-            symbol,
-            row.date,
-            float(row.Open),
-            float(row.High),
-            float(row.Low),
-            float(row.Close),
-            int(row.Volume) if pd.notna(row.Volume) else 0,
-        )
+        return []
+    return [
+        {
+            "symbol": symbol,
+            "date": row.date,
+            "open": float(row.Open),
+            "high": float(row.High),
+            "low": float(row.Low),
+            "close": float(row.Close),
+            "volume": int(row.Volume) if pd.notna(row.Volume) else 0,
+        }
         for row in df.itertuples(index=False)
     ]
-    if not rows:
-        return
 
-    # High-throughput batch insert via psycopg2 execute_values (single round trip)
+
+def upsert_price_dicts(engine, param_dicts: list[dict]):
+    if not param_dicts:
+        return
     if engine.dialect.name == "postgresql":
+        rows = [
+            (r["symbol"], r["date"], r["open"], r["high"], r["low"], r["close"], r["volume"])
+            for r in param_dicts
+        ]
         raw_conn = engine.raw_connection()
         try:
             from psycopg2.extras import execute_values
@@ -246,20 +285,19 @@ def upsert_prices(engine, symbol: str, df: pd.DataFrame):
         finally:
             raw_conn.close()
 
-    param_dicts = [
-        {
-            "symbol": r[0],
-            "date": r[1],
-            "open": r[2],
-            "high": r[3],
-            "low": r[4],
-            "close": r[5],
-            "volume": r[6],
-        }
-        for r in rows
-    ]
-    for i in range(0, len(param_dicts), 200):
-        _exec_batch_with_retry(engine, _UPSERT_PRICE_STMT, param_dicts[i : i + 200])
+    multi_row_upsert(
+        engine,
+        table="prices_daily",
+        columns=_PRICE_COLUMNS,
+        rows=param_dicts,
+        conflict_cols=("symbol", "date"),
+        update_cols=_PRICE_UPDATE_COLS,
+        chunk_size=100,
+    )
+
+
+def upsert_prices(engine, symbol: str, df: pd.DataFrame):
+    upsert_price_dicts(engine, _df_to_price_dicts(symbol, df))
 
 
 def main():
@@ -310,39 +348,120 @@ def main():
             continue
         to_fetch.append((company, start, mode))
 
-    def do_fetch(item):
-        company, start, mode = item
-        df = fetch_one(company["yahoo_ticker"], start=start)
-        return df, start
+    # Group incremental symbols whose start dates are within 14 days so
+    # they share large ~35-ticker batches instead of hundreds of single requests.
+    full_items = []
+    inc_items = []
+    for item in to_fetch:
+        if item[1] is None:
+            full_items.append(item)
+        else:
+            inc_items.append(item)
+    inc_items.sort(key=lambda it: it[1])
 
-    db_failed_keys = []
+    batches: list[tuple[date | None, list]] = []
+    # Full backfills: 25 tickers per batch
+    for i in range(0, len(full_items), 25):
+        batches.append((None, full_items[i : i + 25]))
 
-    def handle_result(item, result, error):
-        company, start, mode = item
-        symbol = company["symbol"]
-        if error is not None:
-            print(f"[{symbol}] FAILED ({mode}): {error}")
-            return
-        df, _ = result
-        if df is None:
-            print(f"[{symbol}] no new data ({mode})")
-            counts["no_data"] += 1
+    # Incremental buckets: group up to 35 tickers whose start dates are within 14 days
+    cur_bucket: list = []
+    bucket_start: date | None = None
+    for item in inc_items:
+        _, s, _ = item
+        if not cur_bucket or len(cur_bucket) >= 35 or (s - bucket_start).days > 14:
+            if cur_bucket:
+                batches.append((bucket_start, cur_bucket))
+            cur_bucket = [item]
+            bucket_start = s
+        else:
+            cur_bucket.append(item)
+    if cur_bucket:
+        batches.append((bucket_start, cur_bucket))
+
+    summary = RunSummary()
+    write_buffer: list[dict] = []
+
+    def flush_buffer():
+        nonlocal write_buffer
+        if not write_buffer:
             return
         try:
-            upsert_prices(engine, symbol, df)
+            upsert_price_dicts(engine, write_buffer)
         except Exception as exc:
-            print(f"[{symbol}] DB WRITE FAILED ({mode}): {exc}")
-            db_failed_keys.append(symbol)
-            return
-        print(f"[{symbol}] wrote {len(df)} row(s) ({mode})")
-        counts["full_backfill" if start is None else "incremental"] += 1
+            print(f"[BATCH] DB WRITE FAILED ({len(write_buffer)} rows): {exc}", flush=True)
+            # Fall back per symbol so one bad symbol never drops the whole batch
+            by_sym: dict[str, list[dict]] = defaultdict(list)
+            for row in write_buffer:
+                by_sym[row["symbol"]].append(row)
+            for sym, sym_rows in by_sym.items():
+                try:
+                    upsert_price_dicts(engine, sym_rows)
+                except Exception as sym_exc:
+                    print(f"[{sym}] DB WRITE FAILED: {sym_exc}", flush=True)
+                    summary.n_ok = max(0, summary.n_ok - 1)
+                    summary.n_failed += 1
+                    summary.failed_keys.append(sym)
+        write_buffer = []
 
-    runner = ConcurrentRunner(max_workers=args.workers, delay_seconds=1.5)
-    summary = runner.run(to_fetch, do_fetch, handle_result, key=lambda item: item[0]["symbol"])
-    if db_failed_keys:
-        summary.n_ok = max(0, summary.n_ok - len(db_failed_keys))
-        summary.n_failed += len(db_failed_keys)
-        summary.failed_keys.extend(db_failed_keys)
+    for b_idx, (batch_start, items) in enumerate(batches, 1):
+        tickers = [c["yahoo_ticker"] for c, _, _ in items]
+        mode_label = f"start={batch_start}" if batch_start is not None else "period=max"
+        print(f"[batch {b_idx}/{len(batches)}] fetching {len(items)} tickers ({mode_label})...", flush=True)
+
+        batch_results: dict[str, pd.DataFrame | None] = {}
+        batch_failed: set[str] = set()
+        batch_error: Exception | None = None
+        try:
+            batch_results = _download_batch(tickers, start=batch_start)
+        except Exception as exc:
+            batch_error = exc
+
+        if batch_error is not None:
+            # Batch call failed: fall back individually for this small batch
+            for company, start, mode in items:
+                sym = company["symbol"]
+                try:
+                    df = fetch_one(company["yahoo_ticker"], start=start)
+                    batch_results[company["yahoo_ticker"]] = df
+                except Exception as item_exc:
+                    print(f"[{sym}] FAILED ({mode}): {item_exc}", flush=True)
+                    summary.n_failed += 1
+                    summary.failed_keys.append(sym)
+                    batch_failed.add(sym)
+
+        for company, start, mode in items:
+            sym = company["symbol"]
+            if sym in batch_failed:
+                continue
+            df = batch_results.get(company["yahoo_ticker"])
+            if df is None or df.empty:
+                print(f"[{sym}] no new data ({mode})", flush=True)
+                counts["no_data"] += 1
+                summary.n_ok += 1
+                continue
+
+            # Filter out dates already present in DB so legacy-2y checks on
+            # recent IPOs (HYUNDAI, JIOFIN, ICICIAMC...) never re-write history.
+            earliest, latest = date_ranges.get(sym, (None, None))
+            if earliest is not None and latest is not None and not args.full_refetch:
+                df = df[(df["date"] < earliest) | (df["date"] > latest)]
+                if df.empty:
+                    print(f"[{sym}] no new data ({mode})", flush=True)
+                    counts["no_data"] += 1
+                    summary.n_ok += 1
+                    continue
+
+            new_dicts = _df_to_price_dicts(sym, df)
+            write_buffer.extend(new_dicts)
+            summary.n_ok += 1
+            counts["full_backfill" if start is None else "incremental"] += 1
+            print(f"[{sym}] queued {len(new_dicts)} row(s) ({mode})", flush=True)
+
+            if len(write_buffer) >= 200:
+                flush_buffer()
+
+    flush_buffer()
 
     print()
     print("fetch_prices summary")

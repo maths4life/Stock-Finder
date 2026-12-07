@@ -89,7 +89,7 @@ import argparse
 import yfinance as yf
 from sqlalchemy import text
 
-from ingest.db import get_engine
+from ingest.db import get_engine, multi_row_upsert
 from ingest.fetch_shareholding import UPSERT_SHAREHOLDING
 from ingest.fetch_shareholding import _from_yfinance as _shareholding_from_yfinance
 from ingest.fiscal import fiscal_quarter_label
@@ -296,6 +296,23 @@ UPSERT_COMPANY_METADATA = text("""
 """)
 
 
+_FIN_COLUMNS = (
+    "symbol", "quarter", "fiscal_year_end", "revenue_cr", "net_profit_cr",
+    "ebitda_margin_pct", "eps", "roe_pct", "roce_pct", "debt_to_equity",
+    "current_ratio", "free_cash_flow_cr", "pe", "pb", "peg",
+    "revenue_growth_pct", "profit_growth_pct", "dividend_yield_pct",
+    "market_cap_cr", "book_value", "source",
+)
+_FIN_UPDATE_COLS = _FIN_COLUMNS[2:]
+
+_SH_COLUMNS = (
+    "symbol", "quarter", "period_end", "promoter_pct", "fii_pct", "dii_pct",
+    "mutual_funds_pct", "public_pct", "government_pct", "others_pct",
+    "pledge_pct", "source",
+)
+_SH_UPDATE_COLS = _SH_COLUMNS[2:]
+
+
 @retry(times=3, base_delay_seconds=2.0)
 def upsert_financials(engine, row: dict):
     with engine.begin() as conn:
@@ -312,6 +329,14 @@ def upsert_company_metadata(engine, symbol: str, meta: dict):
 def upsert_shareholding(engine, row: dict):
     with engine.begin() as conn:
         conn.execute(UPSERT_SHAREHOLDING, row)
+
+
+@retry(times=3, base_delay_seconds=2.0)
+def _flush_metadata_batch(engine, meta_rows: list[dict]):
+    if not meta_rows:
+        return
+    with engine.begin() as conn:
+        conn.execute(UPSERT_COMPANY_METADATA, meta_rows)
 
 
 # ------------------------------------------------------------------
@@ -344,7 +369,7 @@ def main():
     parser.add_argument("--limit", type=int, default=None, help="Only process the first N universe companies (smoke test)")
     parser.add_argument("--dry-run", action="store_true", help="Fetch and parse but skip all DB writes")
     parser.add_argument("--skip-shareholding", action="store_true", help="Only write financials_quarterly, skip the shareholding_pattern approximation")
-    parser.add_argument("--workers", type=int, default=4, help="Concurrent fetch workers (default 4)")
+    parser.add_argument("--workers", type=int, default=6, help="Concurrent fetch workers (default 6)")
     args = parser.parse_args()
 
     engine = None if args.dry_run else get_engine()
@@ -352,42 +377,91 @@ def main():
 
     counts = {"ok": 0, "roce": 0, "shareholding": 0, "metadata": 0}
     db_failed_keys = []
+    fin_buffer: list[dict] = []
+    meta_buffer: list[dict] = []
+    sh_buffer: list[dict] = []
+
+    def flush_buffers():
+        if not engine:
+            fin_buffer.clear()
+            meta_buffer.clear()
+            sh_buffer.clear()
+            return
+        if fin_buffer:
+            try:
+                multi_row_upsert(
+                    engine,
+                    table="financials_quarterly",
+                    columns=_FIN_COLUMNS,
+                    rows=[{**r, "source": "yfinance"} for r in fin_buffer],
+                    conflict_cols=("symbol", "quarter"),
+                    update_cols=_FIN_UPDATE_COLS,
+                    extra_update_sets=("updated_at = CURRENT_TIMESTAMP",),
+                    chunk_size=40,
+                )
+            except Exception as exc:
+                print(f"[BATCH] financials write failed ({len(fin_buffer)} rows): {exc}")
+                for r in fin_buffer:
+                    try:
+                        upsert_financials(engine, r)
+                    except Exception as row_exc:
+                        print(f"[{r['symbol']}] DB WRITE FAILED (financials): {row_exc}")
+                        db_failed_keys.append(r["symbol"])
+            fin_buffer.clear()
+        if meta_buffer:
+            try:
+                _flush_metadata_batch(engine, meta_buffer)
+            except Exception as exc:
+                print(f"[BATCH] metadata write failed ({len(meta_buffer)} rows): {exc}")
+            meta_buffer.clear()
+        if sh_buffer:
+            try:
+                multi_row_upsert(
+                    engine,
+                    table="shareholding_pattern",
+                    columns=_SH_COLUMNS,
+                    rows=sh_buffer,
+                    conflict_cols=("symbol", "quarter"),
+                    update_cols=_SH_UPDATE_COLS,
+                    extra_update_sets=("updated_at = CURRENT_TIMESTAMP",),
+                    chunk_size=50,
+                )
+            except Exception as exc:
+                print(f"[BATCH] shareholding write failed ({len(sh_buffer)} rows): {exc}")
+            sh_buffer.clear()
 
     def handle_result(company, result, error):
         symbol = company["symbol"]
         if error is not None:
-            print(f"[{symbol}] FAILED: {error}")
+            print(f"[{symbol}] FAILED: {error}", flush=True)
             return
 
         fin_row = result["fin_row"]
-        try:
-            if engine:
-                upsert_financials(engine, fin_row)
-            counts["ok"] += 1
-            if result["roce_pct"] is not None:
-                counts["roce"] += 1
-            print(f"[{symbol}] pe={fin_row['pe']} roe={fin_row['roe_pct']} roce={fin_row['roce_pct']} "
-                  f"d/e={fin_row['debt_to_equity']} rev_growth={fin_row['revenue_growth_pct']}")
+        fin_buffer.append(fin_row)
+        counts["ok"] += 1
+        if result["roce_pct"] is not None:
+            counts["roce"] += 1
+        print(f"[{symbol}] pe={fin_row['pe']} roe={fin_row['roe_pct']} roce={fin_row['roce_pct']} "
+              f"d/e={fin_row['debt_to_equity']} rev_growth={fin_row['revenue_growth_pct']}", flush=True)
 
-            if result["meta"] is not None:
-                if engine:
-                    upsert_company_metadata(engine, symbol, result["meta"])
-                counts["metadata"] += 1
+        if result["meta"] is not None:
+            meta_buffer.append({**result["meta"], "symbol": symbol})
+            counts["metadata"] += 1
 
-            if not args.skip_shareholding:
-                sh_row = _shareholding_from_yfinance(symbol, company["yahoo_ticker"], info=result["info"])
-                if sh_row is not None:
-                    sh_row["symbol"] = symbol
-                    sh_row["quarter"] = fiscal_quarter_label(sh_row["period_end"])
-                    if engine:
-                        upsert_shareholding(engine, sh_row)
-                    counts["shareholding"] += 1
-        except Exception as exc:
-            print(f"[{symbol}] DB WRITE FAILED: {exc}")
-            db_failed_keys.append(symbol)
+        if not args.skip_shareholding:
+            sh_row = _shareholding_from_yfinance(symbol, company["yahoo_ticker"], info=result["info"])
+            if sh_row is not None:
+                sh_row["symbol"] = symbol
+                sh_row["quarter"] = fiscal_quarter_label(sh_row["period_end"])
+                sh_buffer.append(sh_row)
+                counts["shareholding"] += 1
 
-    runner = ConcurrentRunner(max_workers=args.workers, delay_seconds=1.5)
+        if len(fin_buffer) >= 25:
+            flush_buffers()
+
+    runner = ConcurrentRunner(max_workers=args.workers, delay_seconds=0.8)
     summary = runner.run(companies, _fetch_one, handle_result, key=lambda c: c["symbol"])
+    flush_buffers()
     if db_failed_keys:
         summary.n_ok = max(0, summary.n_ok - len(db_failed_keys))
         summary.n_failed += len(db_failed_keys)
