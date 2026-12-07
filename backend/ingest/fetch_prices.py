@@ -147,7 +147,7 @@ def _clean_downloaded_df(df: pd.DataFrame | None) -> pd.DataFrame | None:
     if isinstance(clean.columns, pd.MultiIndex):
         clean.columns = [c[0] if isinstance(c, tuple) else c for c in clean.columns]
     clean = clean.reset_index()
-    clean.rename(columns={"Date": "date"}, inplace=True)
+    clean.rename(columns={"Date": "date", "Datetime": "date"}, inplace=True)
     if "date" not in clean.columns:
         return None
     clean["date"] = pd.to_datetime(clean["date"]).dt.date
@@ -160,26 +160,22 @@ def _clean_downloaded_df(df: pd.DataFrame | None) -> pd.DataFrame | None:
 
 @retry(times=3, base_delay_seconds=2.0)
 def fetch_one(yahoo_ticker: str, start: date | None = None) -> pd.DataFrame | None:
-    """Fetch OHLCV for one ticker. If `start` is given, requests only
-    data from that date forward (incremental refresh); otherwise pulls
-    the full HISTORY_PERIOD backfill (first-ever fetch for this symbol,
-    or an explicit --full-refetch)."""
+    """Fetch OHLCV for one ticker via Ticker.history() (avoids yf.download's
+    global shared._DFS state). If `start` is given, requests only data from that
+    date forward (incremental refresh); otherwise pulls HISTORY_PERIOD backfill."""
+    ticker = yf.Ticker(yahoo_ticker)
     if start is not None:
-        df = yf.download(
-            yahoo_ticker,
+        df = ticker.history(
             start=start.isoformat(),
             interval="1d",
             auto_adjust=False,
-            progress=False,
             timeout=20,
         )
     else:
-        df = yf.download(
-            yahoo_ticker,
+        df = ticker.history(
             period=HISTORY_PERIOD,
             interval="1d",
             auto_adjust=False,
-            progress=False,
             timeout=25,
         )
     return _clean_downloaded_df(df)
@@ -226,9 +222,7 @@ def _download_batch(yahoo_tickers: list[str], start: date | None = None) -> dict
         for t in yahoo_tickers:
             out[t] = _clean_downloaded_df(data[t]) if t in top_level else None
     else:
-        cleaned = _clean_downloaded_df(data)
-        for t in yahoo_tickers:
-            out[t] = cleaned if t == yahoo_tickers[0] else None
+        raise ValueError(f"Expected MultiIndex columns for batch {yahoo_tickers[:3]}, got {list(data.columns)}")
     return out
 
 
@@ -292,8 +286,18 @@ def upsert_price_dicts(engine, param_dicts: list[dict]):
         rows=param_dicts,
         conflict_cols=("symbol", "date"),
         update_cols=_PRICE_UPDATE_COLS,
-        chunk_size=100,
+        chunk_size=125,
     )
+
+
+@retry(times=3, base_delay_seconds=2.0)
+def _prune_rows_before(engine, symbol: str, min_date: date):
+    """Remove any phantom rows predating a symbol's true listing date on --full-refetch."""
+    with engine.begin() as conn:
+        conn.execute(
+            text("delete from prices_daily where symbol = :sym and date < :min_date"),
+            {"sym": symbol, "min_date": min_date},
+        )
 
 
 def upsert_prices(engine, symbol: str, df: pd.DataFrame):
@@ -318,7 +322,8 @@ def main():
 
     universe = UNIVERSE[: args.limit] if args.limit else UNIVERSE
     symbols = [c["symbol"] for c in universe]
-    date_ranges = {} if args.full_refetch else get_price_date_ranges(engine, symbols)
+    existing_ranges = get_price_date_ranges(engine, symbols)
+    date_ranges = {} if args.full_refetch else existing_ranges
 
     counts = {"full_backfill": 0, "incremental": 0, "already_current": 0, "no_data": 0}
 
@@ -453,12 +458,17 @@ def main():
                     continue
 
             new_dicts = _df_to_price_dicts(sym, df)
+            if args.full_refetch and new_dicts:
+                min_fetched_date = min(d["date"] for d in new_dicts)
+                existing_earliest, _ = existing_ranges.get(sym, (None, None))
+                if existing_earliest is not None and existing_earliest < min_fetched_date:
+                    _prune_rows_before(engine, sym, min_fetched_date)
             write_buffer.extend(new_dicts)
             summary.n_ok += 1
             counts["full_backfill" if start is None else "incremental"] += 1
             print(f"[{sym}] queued {len(new_dicts)} row(s) ({mode})", flush=True)
 
-            if len(write_buffer) >= 200:
+            if len(write_buffer) >= 500:
                 flush_buffer()
 
     flush_buffer()

@@ -15,6 +15,12 @@ on:
     - cron: "30 20 * * 6"
 
   workflow_dispatch:
+    inputs:
+      full_refetch:
+        description: "Re-fetch full price history (--full-refetch)"
+        required: false
+        default: false
+        type: boolean
 
   push:
     branches:
@@ -52,7 +58,12 @@ jobs:
 
       - name: Fetch prices
         working-directory: backend
-        run: python -m ingest.fetch_prices
+        run: |
+          if [ "${{ inputs.full_refetch }}" = "true" ]; then
+            python -m ingest.fetch_prices --full-refetch
+          else
+            python -m ingest.fetch_prices
+          fi
 
       - name: Compute technical snapshot
         working-directory: backend
