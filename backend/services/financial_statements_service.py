@@ -1,26 +1,11 @@
 """Business logic for Module 7 — Quarterly & Annual Financial Statements.
 
 Reads the real multi-period history in `financial_statements` (written by
-`ingest/fetch_financial_statements.py`) and returns the Current/Previous/
-Difference/Growth% comparison the Research page's Quarterly Comparison
-and Annual Comparison tables render. All arithmetic (diff, growth%)
-happens here, never on the frontend — same convention as every other
-derived-data service in this codebase (see fundamental_service.py's own
-docstring for the same rule).
-
-This supersedes the old `fundamental_service.get_quarterly_comparison` /
-`get_annual_comparison`, which inferred quarterly-vs-annual by the gap
-between two dated rows in `financials_quarterly` — a heuristic that
-never actually worked because nothing wrote more than one dated row per
-company (see db/schema.sql's `financial_statements` comment block for
-the full explanation). `financial_statements` has an explicit
-`period_type` column, so no inference is needed here at all.
-
-Both `get_quarterly_comparison` and `get_annual_comparison` return the
-exact same shape the frontend already expects (`ComparisonTable` in
-schemas/company.py / shared/api/types.ts) — this module is a drop-in
-replacement, not a new contract.
+`ingest/fetch_financial_statements.py`) and returns up to the last 4
+quarterly and annual periods rendered by the Research page's Quarterly
+Comparison and Annual Comparison tables.
 """
+from contextlib import nullcontext
 from typing import List, Optional, Tuple
 
 from sqlalchemy import text
@@ -57,47 +42,48 @@ _HISTORY_QUERY = text(
 )
 
 
-def _period_rows(symbol: str, period_type: str, limit: int = 2) -> List[dict]:
-    with engine.connect() as conn:
+def _period_rows(symbol: str, period_type: str, limit: int = 2, conn=None) -> List[dict]:
+    ctx = nullcontext(conn) if conn is not None else engine.connect()
+    with ctx as active_conn:
         rows = (
-            conn.execute(_HISTORY_QUERY, {"symbol": symbol.upper(), "period_type": period_type, "limit": limit})
+            active_conn.execute(_HISTORY_QUERY, {"symbol": symbol.upper(), "period_type": period_type, "limit": limit})
             .mappings()
             .all()
         )
     return list(rows)
 
 
-def _metric_row(label: str, column: str, current: Optional[dict], previous: Optional[dict]) -> dict:
-    cur_val = float(current[column]) if current and current[column] is not None else None
-    prev_val = float(previous[column]) if previous and previous[column] is not None else None
-    diff = cur_val - prev_val if cur_val is not None and prev_val is not None else None
-    growth = (diff / abs(prev_val)) * 100 if diff is not None and prev_val else None
-    return {"metric": label, "current": cur_val, "previous": prev_val, "diff": diff, "growthPct": growth}
+_COMPARISON_PERIODS = 4
 
 
-def _comparison_table(symbol: str, period_type: str) -> dict:
-    rows = _period_rows(symbol, period_type, limit=2)
-    current = rows[0] if rows else None
-    previous = rows[1] if len(rows) > 1 else None
+def _comparison_table(symbol: str, period_type: str, conn=None) -> dict:
+    rows = _period_rows(symbol, period_type, limit=_COMPARISON_PERIODS, conn=conn)
+    if not rows:
+        return {"labels": [], "rows": []}
     return {
-        "currentLabel": current["period_label"] if current else None,
-        "previousLabel": previous["period_label"] if previous else None,
-        "rows": [_metric_row(label, col, current, previous) for label, col in COMPARISON_METRICS],
+        "labels": [row["period_label"] for row in rows],
+        "rows": [
+            {
+                "metric": label,
+                "values": [float(r[col]) if r[col] is not None else None for r in rows],
+            }
+            for label, col in COMPARISON_METRICS
+        ],
     }
 
 
-def get_quarterly_comparison(symbol: str) -> dict:
+def get_quarterly_comparison(symbol: str, conn=None) -> dict:
     """GET /company/{symbol}/quarterly (and the embedded
-    Company.quarterlyComparison field) — Current vs Previous Quarter,
-    most recent two `period_type='quarterly'` rows for this symbol."""
-    return _comparison_table(symbol, "quarterly")
+    Company.quarterlyComparison field) — up to the last 4
+    `period_type='quarterly'` rows for this symbol (newest first)."""
+    return _comparison_table(symbol, "quarterly", conn=conn)
 
 
-def get_annual_comparison(symbol: str) -> dict:
+def get_annual_comparison(symbol: str, conn=None) -> dict:
     """GET /company/{symbol}/annual (and the embedded
-    Company.annualComparison field) — Current vs Previous FY, most
-    recent two `period_type='annual'` rows for this symbol."""
-    return _comparison_table(symbol, "annual")
+    Company.annualComparison field) — up to the last 4
+    `period_type='annual'` rows for this symbol (newest first)."""
+    return _comparison_table(symbol, "annual", conn=conn)
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +150,50 @@ def _linear_direction(values: List[Optional[float]]) -> str:
     return "Contracting"
 
 
+def build_earnings_quality_stats(records: list[dict]) -> Optional[dict]:
+    """Shared earnings-quality calculation from newest-first quarterly statement rows."""
+    profit_values = [
+        float(rec["net_profit_cr"])
+        for rec in records
+        if rec.get("net_profit_cr") is not None
+    ]
+    n = len(profit_values)
+    if n < 2:
+        return None
+
+    direction = _linear_direction(profit_values)
+    overall_slope = profit_values[0] - profit_values[-1]
+    pairs = [profit_values[i] - profit_values[i + 1] for i in range(n - 1)]
+    if overall_slope >= 0:
+        matching = sum(1 for d in pairs if d >= 0)
+    else:
+        matching = sum(1 for d in pairs if d < 0)
+    consistency_score = round(matching / len(pairs), 3) if pairs else 0.0
+
+    fcf_list = [
+        float(rec["free_cash_flow_cr"])
+        for rec in records
+        if rec.get("free_cash_flow_cr") is not None
+    ]
+    cum_pat = sum(profit_values)
+    cum_fcf = sum(fcf_list) if fcf_list else None
+    cfo_to_pat_ratio = (
+        round(cum_fcf / cum_pat, 2)
+        if cum_fcf is not None and cum_pat > 0
+        else None
+    )
+
+    return {
+        "direction": direction,
+        "consistency_score": consistency_score,
+        "n_periods": n,
+        "profit_series": profit_values,
+        "cfo_to_pat_ratio": cfo_to_pat_ratio,
+        "cum_fcf_cr": round(cum_fcf, 2) if cum_fcf is not None else None,
+        "cum_pat_cr": round(cum_pat, 2),
+    }
+
+
 def _trend_signal(label: str, column_values: List[Optional[float]], unit: str = "") -> dict:
     direction = _linear_direction(column_values)
     non_null = [v for v in column_values if v is not None]
@@ -221,7 +251,7 @@ def _extract_year(val) -> int:
     return int(val)
 
 
-def get_historical_pe_range(symbol: str, current_pe: Optional[float]) -> Optional[dict]:
+def get_historical_pe_range(symbol: str, current_pe: Optional[float], conn=None) -> Optional[dict]:
     """Compute an approximate historical P/E range using annual EPS from
     `financial_statements` and annual OHLC from `prices_daily`. Falls back to
     summing 4 quarterly EPS figures when annual statements are unavailable.
@@ -244,11 +274,12 @@ def get_historical_pe_range(symbol: str, current_pe: Optional[float]) -> Optiona
         except (ValueError, TypeError):
             current_pe = None
 
-    with engine.connect() as conn:
-        eps_rows = conn.execute(_HISTORICAL_PE_QUERY, {"symbol": symbol.upper()}).mappings().all()
+    ctx = nullcontext(conn) if conn is not None else engine.connect()
+    with ctx as active_conn:
+        eps_rows = active_conn.execute(_HISTORICAL_PE_QUERY, {"symbol": symbol.upper()}).mappings().all()
         # Fall back to quarterly statements if annual EPS has < 2 rows
         if len(eps_rows) < 2:
-            q_rows = conn.execute(_QUARTERLY_PE_QUERY, {"symbol": symbol.upper()}).mappings().all()
+            q_rows = active_conn.execute(_QUARTERLY_PE_QUERY, {"symbol": symbol.upper()}).mappings().all()
             # Aggregate quarterly EPS into year sums
             q_by_year: dict[int, list[float]] = {}
             for r in q_rows:
@@ -262,7 +293,7 @@ def get_historical_pe_range(symbol: str, current_pe: Optional[float]) -> Optiona
                 _extract_year(row["period_end"]): float(row["eps"]) for row in eps_rows
             }
 
-        price_rows = conn.execute(_ANNUAL_PRICES_QUERY, {"symbol": symbol.upper()}).mappings().all()
+        price_rows = active_conn.execute(_ANNUAL_PRICES_QUERY, {"symbol": symbol.upper()}).mappings().all()
 
     if not eps_by_year or not price_rows:
         return None
@@ -317,7 +348,7 @@ def get_historical_pe_range(symbol: str, current_pe: Optional[float]) -> Optiona
     }
 
 
-def get_trend_signals(symbol: str) -> List[dict]:
+def get_trend_signals(symbol: str, conn=None) -> List[dict]:
     """Returns directional trend signals for the 4 key value-creation
     metrics — Revenue, Net Profit, EBITDA Margin, and Free Cash Flow —
     computed from the last 4 quarters of `financial_statements`.
@@ -330,9 +361,10 @@ def get_trend_signals(symbol: str) -> List[dict]:
       unit      — 'Cr' for absolute amounts, '%' for margin
       series    — [newest, ..., oldest] list for optional sparklines
     """
-    with engine.connect() as conn:
+    ctx = nullcontext(conn) if conn is not None else engine.connect()
+    with ctx as active_conn:
         rows = (
-            conn.execute(
+            active_conn.execute(
                 _TREND_HISTORY_QUERY,
                 {"symbol": symbol.upper(), "limit": _TREND_PERIODS},
             )

@@ -12,6 +12,7 @@ export const queryKeys = {
     detail: (symbol: string) => ["companies", "detail", symbol] as const,
     search: (query: string) => ["companies", "search", query] as const,
     prices: (symbol: string, range: string) => ["companies", "prices", symbol, range] as const,
+    sectors: ["companies", "sectors"] as const,
   },
   discoverGroups: ["discover-groups"] as const,
   pipeline: ["pipeline"] as const,

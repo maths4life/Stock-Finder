@@ -1,13 +1,8 @@
 import type { ComparisonTable } from "@/shared/api/types";
-import { cn } from "@/shared/utils/utils";
 
 /**
- * Research page's Quarterly/Annual Financial Comparison sections. Same
- * grid-header/hairline-row table shape as the existing Shareholding
- * section in research.$symbol.tsx, reused rather than inventing a new
- * table style. Diff/Growth% are pre-computed by the backend (see
- * backend/services/fundamental_service.py) — this component only
- * formats and colors them, no arithmetic here.
+ * Research page's Quarterly/Annual Financial Statement tables showing up to
+ * the last 4 available periods (newest first) without diff or growth columns.
  */
 
 const CRORE_METRICS = new Set([
@@ -22,8 +17,8 @@ const CRORE_METRICS = new Set([
 ]);
 const PERCENT_METRICS = new Set(["EBITDA Margin", "Operating Margin", "ROE", "ROCE"]);
 
-function formatMetricValue(metric: string, value: number | null): string {
-  if (value === null) return "N/A";
+function formatMetricValue(metric: string, value: number | null | undefined): string {
+  if (value == null) return "N/A";
   if (CRORE_METRICS.has(metric))
     return `₹${value.toLocaleString("en-IN", { maximumFractionDigits: 0 })}cr`;
   if (PERCENT_METRICS.has(metric)) return `${value.toFixed(1)}%`;
@@ -31,72 +26,53 @@ function formatMetricValue(metric: string, value: number | null): string {
   return value.toFixed(2);
 }
 
-function formatDiff(metric: string, diff: number | null): string {
-  if (diff === null) return "N/A";
-  const sign = diff >= 0 ? "+" : "";
-  return sign + formatMetricValue(metric, diff);
-}
-
-function formatGrowth(growthPct: number | null): string {
-  if (growthPct === null) return "N/A";
-  return `${growthPct >= 0 ? "+" : ""}${growthPct.toFixed(1)}%`;
-}
-
 export function FinancialComparisonTable({ data }: { data: ComparisonTable }) {
+  const labels = data.labels ?? [];
+  if (labels.length === 0) {
+    return (
+      <div className="w-full rounded-lg ring-1 ring-hairline px-5 py-8 text-center text-sm text-ink-muted">
+        No financial statements available yet.
+      </div>
+    );
+  }
+
   return (
-    <div className="w-full rounded-lg ring-1 ring-hairline overflow-hidden">
+    <div className="w-full rounded-lg ring-1 ring-hairline overflow-x-auto">
       <table className="w-full border-collapse">
         <thead>
           <tr className="bg-secondary/50">
-            <th className="text-left font-medium text-metric-label px-5 py-3">Metric</th>
-            <th className="text-right font-medium text-metric-label px-5 py-3">
-              {data.currentLabel ?? "Current"}
+            <th className="text-left font-medium text-metric-label pl-4 pr-3 sm:pl-5 py-3 whitespace-nowrap">
+              Metric
             </th>
-            <th className="text-right font-medium text-metric-label px-5 py-3">
-              {data.previousLabel ?? "Previous"}
-            </th>
-            <th className="text-right font-medium text-metric-label px-5 py-3">Difference</th>
-            <th className="text-right font-medium text-metric-label px-5 py-3">Growth %</th>
+            {labels.map((label, idx) => (
+              <th
+                key={`${label}-${idx}`}
+                className="text-right font-medium text-metric-label px-3 py-3 last:pr-4 sm:last:pr-5 whitespace-nowrap"
+              >
+                {label}
+              </th>
+            ))}
           </tr>
         </thead>
         <tbody>
-          {data.rows.map((row) => {
-            const tone =
-              row.diff === null
-                ? "text-ink-muted"
-                : row.diff >= 0
-                  ? "text-positive"
-                  : "text-negative";
-            return (
-              <tr key={row.metric} className="hairline-t">
-                <td className="text-left text-table-label text-ink-muted px-5 py-3.5">
-                  {row.metric}
-                </td>
-                <td className="text-right text-table-value font-medium tabular-nums text-ink px-5 py-3.5">
-                  {formatMetricValue(row.metric, row.current)}
-                </td>
-                <td className="text-right text-table-value tabular-nums text-ink-muted px-5 py-3.5">
-                  {formatMetricValue(row.metric, row.previous)}
-                </td>
+          {data.rows.map((row) => (
+            <tr key={row.metric} className="hairline-t">
+              <td className="text-left text-table-label text-ink-muted pl-4 pr-3 sm:pl-5 py-3.5 whitespace-nowrap">
+                {row.metric}
+              </td>
+              {labels.map((_, idx) => (
                 <td
-                  className={cn(
-                    "text-right text-table-value font-medium tabular-nums px-5 py-3.5",
-                    tone,
-                  )}
+                  key={idx}
+                  className={
+                    "text-right text-table-value tabular-nums px-3 py-3.5 last:pr-4 sm:last:pr-5 whitespace-nowrap " +
+                    (idx === 0 ? "font-medium text-ink" : "text-ink-muted")
+                  }
                 >
-                  {formatDiff(row.metric, row.diff)}
+                  {formatMetricValue(row.metric, row.values?.[idx])}
                 </td>
-                <td
-                  className={cn(
-                    "text-right text-table-value font-medium tabular-nums px-5 py-3.5",
-                    tone,
-                  )}
-                >
-                  {formatGrowth(row.growthPct)}
-                </td>
-              </tr>
-            );
-          })}
+              ))}
+            </tr>
+          ))}
         </tbody>
       </table>
     </div>

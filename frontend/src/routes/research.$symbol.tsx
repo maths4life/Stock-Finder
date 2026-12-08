@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   Check,
   ChevronRight,
-  ExternalLink,
   NotebookPen,
 } from "lucide-react";
 import { AppShell } from "@/shared/components/layout/AppShell";
@@ -78,9 +77,7 @@ export const Route = createFileRoute("/research/$symbol")({
 
 function ResearchDetail() {
   const { symbol } = Route.useParams();
-  console.log("[SSR/Client] symbol:", symbol);
   const { data: c, isPending, isError, error, refetch } = useCompany(symbol);
-  console.log("[SSR/Client] c exists:", Boolean(c), "isPending:", isPending);
   const [priceRange, setPriceRange] = useState<PriceRange>(DEFAULT_PRICE_RANGE);
   const { data: prices, isPending: pricesPending } = useCompanyPrices(symbol, priceRange);
   const { data: journalEntries = [] } = useJournalEntries();
@@ -514,7 +511,7 @@ function ResearchDetail() {
                   <div>
                     <h2 className="text-section-heading">Financial Statements & Comparisons</h2>
                     <p className="text-sm text-ink-muted mt-1">
-                      Quarterly and annual financial comparisons across revenue, profit, and
+                      Last 4 quarterly and annual financial statements across revenue, profit, and
                       operating performance.
                     </p>
                   </div>

@@ -14,9 +14,9 @@ Scalability notes (see API_CONTRACT.md for the full review):
 - Risk/return/horizon heuristics live in scoring_service.py, not here,
   since Module 4 and Module 9 will reuse them.
 """
+from contextlib import nullcontext
 from typing import Dict, List, Optional
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 
 from sqlalchemy import bindparam, text
 
@@ -24,12 +24,16 @@ from analysis.scoring_engine import compute_scores, verdict_for
 from db.db import engine
 from schemas.company import Company, CompanyListItem
 from services.fundamental_service import (
-    get_annual_comparison,
-    get_quarterly_comparison,
     get_quarterly_financials,
     get_shareholding_trend,
 )
-from services.financial_statements_service import get_trend_signals, get_historical_pe_range
+from services.financial_statements_service import (
+    build_earnings_quality_stats,
+    get_annual_comparison,
+    get_historical_pe_range,
+    get_quarterly_comparison,
+    get_trend_signals,
+)
 from services.shareholding_service import get_shareholding_summary
 from services.scoring_service import (
     expected_return_and_horizon,
@@ -227,7 +231,7 @@ def _compute_sector_percentiles(conn) -> Dict[str, Dict[str, Optional[float]]]:
 
     result: Dict[str, Dict[str, Optional[float]]] = {}
 
-    for sector, peers in by_sector.items():
+    for peers in by_sector.values():
         # Build sorted lists for each metric (None values excluded from the rank)
         roe_vals = sorted(
             [(p["symbol"], float(p["roe_pct"])) for p in peers if p["roe_pct"] is not None],
@@ -349,49 +353,11 @@ def _fetch_earnings_quality_batch(conn, symbols: List[str]) -> Dict[str, Optiona
     for r in rows:
         sym = r["symbol"]
         if sym in by_symbol:
-            by_symbol[sym].append({
-                "net_profit": float(r["net_profit_cr"]) if r["net_profit_cr"] is not None else None,
-                "fcf": float(r["free_cash_flow_cr"]) if r["free_cash_flow_cr"] is not None else None,
-            })
-
-    from services.financial_statements_service import _linear_direction
+            by_symbol[sym].append(dict(r))
 
     out: Dict[str, Optional[Dict]] = {}
     for sym, records in by_symbol.items():
-        profit_values = [rec["net_profit"] for rec in records if rec["net_profit"] is not None]
-        n = len(profit_values)
-        if n < 2:
-            out[sym] = None
-            continue
-
-        direction = _linear_direction(profit_values)
-        overall_slope = profit_values[0] - profit_values[-1]
-        pairs = [(profit_values[i] - profit_values[i + 1]) for i in range(n - 1)]
-        if overall_slope >= 0:
-            matching = sum(1 for d in pairs if d >= 0)
-        else:
-            matching = sum(1 for d in pairs if d < 0)
-        consistency_score = round(matching / len(pairs), 3) if pairs else 0.0
-
-        # Cash conversion: cumulative Free Cash Flow vs. cumulative Net Profit
-        fcf_list = [rec["fcf"] for rec in records if rec["fcf"] is not None]
-        cum_pat = sum(profit_values)
-        cum_fcf = sum(fcf_list) if fcf_list else None
-        cfo_to_pat_ratio = (
-            round(cum_fcf / cum_pat, 2)
-            if cum_fcf is not None and cum_pat > 0
-            else None
-        )
-
-        out[sym] = {
-            "direction": direction,
-            "consistency_score": consistency_score,
-            "n_periods": n,
-            "profit_series": profit_values,
-            "cfo_to_pat_ratio": cfo_to_pat_ratio,
-            "cum_fcf_cr": round(cum_fcf, 2) if cum_fcf is not None else None,
-            "cum_pat_cr": round(cum_pat, 2),
-        }
+        out[sym] = build_earnings_quality_stats(records)
     return out
 
 
@@ -597,6 +563,22 @@ def _valuation_metrics(fields: dict, row) -> dict:
 
 _ALL_COMPANIES_CACHE: Dict[str, tuple] = {}
 _ALL_COMPANIES_CACHE_TTL = 180.0  # 3 minutes
+_SECTORS_CACHE: Dict[str, tuple] = {}
+
+
+def get_sectors() -> List[str]:
+    now = time.monotonic()
+    if "data" in _SECTORS_CACHE:
+        ts, data = _SECTORS_CACHE["data"]
+        if now - ts < _SECTOR_CACHE_TTL:
+            return data
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("select distinct sector from companies where is_active and sector is not null order by sector")
+        ).all()
+    data = [r[0] for r in rows if r[0]]
+    _SECTORS_CACHE["data"] = (now, data)
+    return data
 
 
 def get_all_companies(
@@ -610,16 +592,22 @@ def get_all_companies(
         return []
 
     now = time.monotonic()
-    if not search and not symbols and limit >= 500:
-        if "data" in _ALL_COMPANIES_CACHE:
-            ts, cached_data = _ALL_COMPANIES_CACHE["data"]
-            if now - ts < _ALL_COMPANIES_CACHE_TTL:
-                return cached_data[:limit]
+    if "data" in _ALL_COMPANIES_CACHE:
+        ts, cached_data, cached_limit = _ALL_COMPANIES_CACHE["data"]
+        if now - ts < _ALL_COMPANIES_CACHE_TTL and limit <= cached_limit:
+            items = cached_data
+            if symbols:
+                sym_set = {s.upper() for s in symbols}
+                items = [c for c in items if c["symbol"].upper() in sym_set]
+            if search:
+                q = search.strip().lower()
+                items = [c for c in items if q in c["name"].lower() or q in c["symbol"].lower()]
+            return items[:limit]
 
     params = {"limit": limit}
     where_parts = ["c.is_active"]
     if search:
-        where_parts.append("(c.name ilike :search or c.symbol ilike :search)")
+        where_parts.append("(lower(c.name) like lower(:search) or lower(c.symbol) like lower(:search))")
         params["search"] = f"%{search}%"
     if symbols:
         where_parts.append("c.symbol in :symbols_filter")
@@ -661,77 +649,56 @@ def get_all_companies(
             for row in rows
         ]
 
-        if not search and not symbols and limit >= 500:
-            _ALL_COMPANIES_CACHE["data"] = (now, items)
+        if not search and not symbols and limit >= 1000:
+            _ALL_COMPANIES_CACHE["data"] = (now, items, limit)
 
         return items
 
 
-_PEERS_BY_INDUSTRY_QUERY = text(
-    """
-    select
-        c.symbol, c.name, c.exchange, c.sector, c.industry,
-        f.market_cap_cr, f.pe, f.pb, f.roe_pct, f.roce_pct,
-        de.debt_to_equity,
-        t.close, t.change_pct,
-        s.overall_score, s.verdict
-    from companies c
-    left join financials_quarterly f
-        on f.symbol = c.symbol and f.quarter = 'latest'
-    left join (
-        select symbol, debt_to_equity
-        from (
-            select symbol, debt_to_equity,
-                   row_number() over (partition by symbol order by fiscal_year_end desc nulls last) as rn
-            from financials_quarterly
-            where debt_to_equity is not null
-        ) where rn = 1
-    ) de on de.symbol = c.symbol
-    left join technical_snapshot t on t.symbol = c.symbol
-    left join scores s on s.symbol = c.symbol
-    where c.industry = :industry and c.is_active
-    order by f.market_cap_cr desc nulls last
-    limit :limit
-    """
-)
-
-_PEERS_BY_SECTOR_QUERY = text(
-    """
-    select
-        c.symbol, c.name, c.exchange, c.sector, c.industry,
-        f.market_cap_cr, f.pe, f.pb, f.roe_pct, f.roce_pct,
-        de.debt_to_equity,
-        t.close, t.change_pct,
-        s.overall_score, s.verdict
-    from companies c
-    left join financials_quarterly f
-        on f.symbol = c.symbol and f.quarter = 'latest'
-    left join (
-        select symbol, debt_to_equity
-        from (
-            select symbol, debt_to_equity,
-                   row_number() over (partition by symbol order by fiscal_year_end desc nulls last) as rn
-            from financials_quarterly
-            where debt_to_equity is not null
-        ) where rn = 1
-    ) de on de.symbol = c.symbol
-    left join technical_snapshot t on t.symbol = c.symbol
-    left join scores s on s.symbol = c.symbol
-    where c.sector = :sector and c.is_active
-    order by f.market_cap_cr desc nulls last
-    limit :limit
-    """
-)
+def _build_peers_query(where_clause: str, include_order_limit: bool = True):
+    tail = "order by f.market_cap_cr desc nulls last limit :limit" if include_order_limit else ""
+    return text(
+        f"""
+        select
+            c.symbol, c.name, c.exchange, c.sector, c.industry,
+            f.market_cap_cr, f.pe, f.pb, f.roe_pct, f.roce_pct,
+            de.debt_to_equity,
+            t.close, t.change_pct,
+            s.overall_score, s.verdict
+        from companies c
+        left join financials_quarterly f
+            on f.symbol = c.symbol and f.quarter = 'latest'
+        left join (
+            select symbol, debt_to_equity
+            from (
+                select symbol, debt_to_equity,
+                       row_number() over (partition by symbol order by fiscal_year_end desc nulls last) as rn
+                from financials_quarterly
+                where debt_to_equity is not null
+            ) where rn = 1
+        ) de on de.symbol = c.symbol
+        left join technical_snapshot t on t.symbol = c.symbol
+        left join scores s on s.symbol = c.symbol
+        where {where_clause}
+        {tail}
+        """
+    )
 
 
-def get_sector_peers(symbol: str, sector: Optional[str] = None, limit: int = 7) -> List[dict]:
+_PEERS_BY_INDUSTRY_QUERY = _build_peers_query("c.industry = :industry and c.is_active")
+_PEERS_BY_SECTOR_QUERY = _build_peers_query("c.sector = :sector and c.is_active")
+_PEER_CURRENT_QUERY = _build_peers_query("c.symbol = :sym", include_order_limit=False)
+
+
+def get_sector_peers(symbol: str, sector: Optional[str] = None, limit: int = 7, conn=None) -> List[dict]:
     """Returns top peer companies in the same industry/sector ranked by market cap.
     Prioritizes fine-grained industry peers (e.g. Speciality Retail, Refineries, Hospitals).
     Falls back to broader sector if industry has fewer than 3 companies.
     Guarantees the target company is included in the list and flagged with isCurrent=True."""
     sym_upper = symbol.upper()
-    with engine.connect() as conn:
-        meta_row = conn.execute(
+    ctx = nullcontext(conn) if conn is not None else engine.connect()
+    with ctx as active_conn:
+        meta_row = active_conn.execute(
             text("select sector, industry from companies where symbol = :sym"),
             {"sym": sym_upper},
         ).mappings().first()
@@ -742,13 +709,13 @@ def get_sector_peers(symbol: str, sector: Optional[str] = None, limit: int = 7) 
 
         rows = []
         if industry:
-            rows = conn.execute(
+            rows = active_conn.execute(
                 _PEERS_BY_INDUSTRY_QUERY,
                 {"industry": industry, "limit": limit},
             ).mappings().all()
 
         if len(rows) < 3 and sector:
-            rows = conn.execute(
+            rows = active_conn.execute(
                 _PEERS_BY_SECTOR_QUERY,
                 {"sector": sector, "limit": limit},
             ).mappings().all()
@@ -760,32 +727,7 @@ def get_sector_peers(symbol: str, sector: Optional[str] = None, limit: int = 7) 
         peer_list = list(rows)
 
         if not current_included:
-            cur_query = text(
-                """
-                select
-                    c.symbol, c.name, c.exchange, c.sector, c.industry,
-                    f.market_cap_cr, f.pe, f.pb, f.roe_pct, f.roce_pct,
-                    de.debt_to_equity,
-                    t.close, t.change_pct,
-                    s.overall_score, s.verdict
-                from companies c
-                left join financials_quarterly f
-                    on f.symbol = c.symbol and f.quarter = 'latest'
-                left join (
-                    select symbol, debt_to_equity
-                    from (
-                        select symbol, debt_to_equity,
-                               row_number() over (partition by symbol order by fiscal_year_end desc nulls last) as rn
-                        from financials_quarterly
-                        where debt_to_equity is not null
-                    ) where rn = 1
-                ) de on de.symbol = c.symbol
-                left join technical_snapshot t on t.symbol = c.symbol
-                left join scores s on s.symbol = c.symbol
-                where c.symbol = :sym
-                """
-            )
-            cur_row = conn.execute(cur_query, {"sym": sym_upper}).mappings().first()
+            cur_row = active_conn.execute(_PEER_CURRENT_QUERY, {"sym": sym_upper}).mappings().first()
             if cur_row:
                 peer_list.append(cur_row)
                 peer_list.sort(key=lambda r: float(r["market_cap_cr"] or 0.0), reverse=True)
@@ -856,17 +798,17 @@ def get_company_by_symbol(symbol: str) -> Optional[dict]:
         # two more small single-symbol queries — see
         # technical_service.get_support_resistance.
         fields["checklist"] = research_checklist(fields)
-        fields["shareholdingTrend"] = get_shareholding_trend(symbol_upper)
-        fields["shareholdingSummary"] = get_shareholding_summary(symbol_upper)
-        fields["quarterlyFinancials"] = get_quarterly_financials(symbol_upper)
+        fields["shareholdingTrend"] = get_shareholding_trend(symbol_upper, conn=conn)
+        fields["shareholdingSummary"] = get_shareholding_summary(symbol_upper, conn=conn)
+        fields["quarterlyFinancials"] = get_quarterly_financials(symbol_upper, conn=conn)
         fields["valuation"] = _valuation_metrics(fields, row)
-        fields["supportResistance"] = get_support_resistance(symbol_upper)
-        fields["quarterlyComparison"] = get_quarterly_comparison(symbol_upper)
-        fields["annualComparison"] = get_annual_comparison(symbol_upper)
-        fields["trendSignals"] = get_trend_signals(symbol_upper)
+        fields["supportResistance"] = get_support_resistance(symbol_upper, conn=conn)
+        fields["quarterlyComparison"] = get_quarterly_comparison(symbol_upper, conn=conn)
+        fields["annualComparison"] = get_annual_comparison(symbol_upper, conn=conn)
+        fields["trendSignals"] = get_trend_signals(symbol_upper, conn=conn)
         fields["historicalPeRange"] = get_historical_pe_range(
-            symbol_upper, fields.get("pe") or None
+            symbol_upper, fields.get("pe") or None, conn=conn
         )
-        fields["peers"] = get_sector_peers(symbol_upper, row["sector"])
+        fields["peers"] = get_sector_peers(symbol_upper, row["sector"], conn=conn)
 
         return Company(**fields).model_dump()

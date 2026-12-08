@@ -24,6 +24,7 @@ the Research page's "Business Summary" section — it always returned ""
 function's own docstring, preserved in git history) and had no other
 caller.
 """
+from contextlib import nullcontext
 from typing import List
 
 from sqlalchemy import bindparam, text
@@ -65,14 +66,15 @@ _SHAREHOLDING_HISTORY_QUERY = text(
 ).bindparams(bindparam("excluded", expanding=True))
 
 
-def get_quarterly_financials(symbol: str, limit: int = QUARTERLY_HISTORY_LIMIT) -> List[dict]:
+def get_quarterly_financials(symbol: str, limit: int = QUARTERLY_HISTORY_LIMIT, conn=None) -> List[dict]:
     """GET /company/{symbol} 'quarterlyFinancials' — one query, real
     revenue/net-profit/EBITDA-margin history from financials_quarterly.
     No calculation invented: values are read straight off the columns
-    ingest/seed_fundamentals.py already writes."""
-    with engine.connect() as conn:
+    populated by fundamentals ingestion."""
+    ctx = nullcontext(conn) if conn is not None else engine.connect()
+    with ctx as active_conn:
         rows = (
-            conn.execute(
+            active_conn.execute(
                 _QUARTERLY_HISTORY_QUERY,
                 {"symbol": symbol.upper(), "excluded": list(_EXCLUDED_PERIODS), "limit": limit},
             )
@@ -91,12 +93,13 @@ def get_quarterly_financials(symbol: str, limit: int = QUARTERLY_HISTORY_LIMIT) 
     ]
 
 
-def get_shareholding_trend(symbol: str, limit: int = SHAREHOLDING_HISTORY_LIMIT) -> List[dict]:
+def get_shareholding_trend(symbol: str, limit: int = SHAREHOLDING_HISTORY_LIMIT, conn=None) -> List[dict]:
     """GET /company/{symbol} 'shareholdingTrend' — one query over
     shareholding_pattern history."""
-    with engine.connect() as conn:
+    ctx = nullcontext(conn) if conn is not None else engine.connect()
+    with ctx as active_conn:
         rows = (
-            conn.execute(
+            active_conn.execute(
                 _SHAREHOLDING_HISTORY_QUERY,
                 {"symbol": symbol.upper(), "excluded": list(_EXCLUDED_PERIODS), "limit": limit},
             )
@@ -128,21 +131,3 @@ def get_shareholding_trend(symbol: str, limit: int = SHAREHOLDING_HISTORY_LIMIT)
             ).model_dump()
         )
     return results
-
-
-
-# ---------------------------------------------------------------------------
-# Quarterly / Annual Financial Comparison tables (Module 7)
-# ---------------------------------------------------------------------------
-# Moved to services/financial_statements_service.py, which reads the new
-# `financial_statements` history table (real period_type='quarterly'/
-# 'annual' rows from ingest/fetch_financial_statements.py) instead of
-# inferring quarterly-vs-annual from row spacing in financials_quarterly
-# — see that table's comment block in db/schema.sql for why the old
-# gap-classification approach here (kept in git history) never actually
-# populated real data. Re-exported below so existing callers
-# (services/company_service.py) don't need to change their import.
-from services.financial_statements_service import (  # noqa: E402
-    get_annual_comparison,
-    get_quarterly_comparison,
-)

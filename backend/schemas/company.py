@@ -112,22 +112,16 @@ class PivotLevels(BaseModel):
 
 class ComparisonRow(BaseModel):
     metric: str
-    current: Optional[float] = None
-    previous: Optional[float] = None
-    diff: Optional[float] = None
-    growthPct: Optional[float] = None
+    values: List[Optional[float]] = Field(default_factory=list)
 
 
 class ComparisonTable(BaseModel):
     """Research page's Quarterly/Annual Financial Comparison tables.
-    `currentLabel`/`previousLabel` are the real period labels from
-    financials_quarterly (e.g. '2024-03-31'), None when that period
-    doesn't exist for this company. Every row where the underlying
-    column has no data for a period is None -- see
-    fundamental_service.get_quarterly_comparison/get_annual_comparison."""
+    `labels` holds up to the last 4 period labels (newest first, e.g.
+    ['Q2 FY27', 'Q1 FY27', 'Q4 FY26', 'Q3 FY26']), and each row's `values`
+    matches those columns in order (None where a metric is unavailable)."""
 
-    currentLabel: Optional[str] = None
-    previousLabel: Optional[str] = None
+    labels: List[str] = Field(default_factory=list)
     rows: List[ComparisonRow] = Field(default_factory=list)
 
 

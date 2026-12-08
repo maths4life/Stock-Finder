@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Dict, List, Set, Tuple
 
 from sqlalchemy import text
-from config.sectors import MACRO_KEYWORDS, NEGATIVE_WORDS, POSITIVE_WORDS, SECTOR_KEYWORDS
+from config.sectors import NEGATIVE_WORDS, POSITIVE_WORDS, SECTOR_KEYWORDS
 from db.db import engine
 from services.news_provider import RawArticle
 
@@ -72,16 +72,6 @@ def classify_article(article: RawArticle, sectors: List[str], company_lexicon: D
                 break
 
     return sorted(matched)
-
-
-def is_macro_relevant(article: RawArticle) -> bool:
-    """Broad market-moving stories (rate decisions, budget, GDP) that
-    matter regardless of sector match -- used by
-    market_summary_generator.py to decide whether a sector with a genuine
-    macro tailwind/headwind but no sector-specific keyword hit still gets
-    a mention."""
-    text = _article_text(article)
-    return any(term in text for term in MACRO_KEYWORDS)
 
 
 def importance_score(article: RawArticle) -> float:

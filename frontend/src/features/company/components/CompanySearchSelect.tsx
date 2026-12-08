@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo } from "react";
-import { Search, X, Check, Building2 } from "lucide-react";
+import { Search, X, Check } from "lucide-react";
 import { useAllCompanies } from "@/features/company/hooks/useCompanies";
 import { UNIVERSE_MAP } from "@/features/company/data/universe";
 import type { Company } from "@/shared/api/types";

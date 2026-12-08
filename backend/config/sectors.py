@@ -55,15 +55,6 @@ SECTOR_KEYWORDS: Dict[str, List[str]] = {
     ],
 }
 
-# Cross-sector macro terms that move sentiment broadly but aren't tied to
-# one sector -- used by market_summary_generator.py to still produce a
-# market-wide note even when a story doesn't classify into any sector.
-MACRO_KEYWORDS: List[str] = [
-    "nifty", "sensex", "fii inflow", "fii outflow", "gdp growth",
-    "inflation", "cpi", "wpi", "union budget", "fiscal deficit",
-    "crude oil", "rupee",
-]
-
 # Simple polarity lexicon for the v1 rule-based sentiment/outlook read.
 # Same "transparent, threshold-based" spirit as services/scoring_service.py
 # -- not a trained sentiment model, just a documented heuristic.

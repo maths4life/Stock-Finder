@@ -182,7 +182,7 @@ def compute_sector_percentiles(engine) -> dict[str, dict]:
         by_sector[row["sector"]].append(dict(row))
 
     result: dict[str, dict] = {}
-    for sector, peers in by_sector.items():
+    for peers in by_sector.values():
         roe_vals = sorted([(p["symbol"], float(p["roe_pct"])) for p in peers if p["roe_pct"] is not None], key=lambda x: x[1])
         roce_vals = sorted([(p["symbol"], float(p["roce_pct"])) for p in peers if p["roce_pct"] is not None], key=lambda x: x[1])
         de_vals = sorted([(p["symbol"], float(p["debt_to_equity"])) for p in peers if p["debt_to_equity"] is not None], key=lambda x: x[1])
@@ -235,35 +235,8 @@ def fetch_fii_dii_trend(engine, symbol: str) -> dict | None:
 
 
 def _build_earnings_quality_dict(rows: list[dict]) -> dict | None:
-    values = [float(r["net_profit_cr"]) for r in rows if r["net_profit_cr"] is not None]
-    n = len(values)
-    if n < 2:
-        return None
-    from services.financial_statements_service import _linear_direction
-    direction = _linear_direction(values)
-    overall_slope = values[0] - values[-1]
-    pairs = [values[i] - values[i + 1] for i in range(n - 1)]
-    matching = sum(1 for d in pairs if (d >= 0 if overall_slope >= 0 else d < 0))
-    consistency_score = round(matching / len(pairs), 3) if pairs else 0.0
-
-    fcf_list = [float(r["free_cash_flow_cr"]) for r in rows if r["free_cash_flow_cr"] is not None]
-    cum_pat = sum(values)
-    cum_fcf = sum(fcf_list) if fcf_list else None
-    cfo_to_pat_ratio = (
-        round(cum_fcf / cum_pat, 2)
-        if cum_fcf is not None and cum_pat > 0
-        else None
-    )
-
-    return {
-        "direction": direction,
-        "consistency_score": consistency_score,
-        "n_periods": n,
-        "profit_series": values,
-        "cfo_to_pat_ratio": cfo_to_pat_ratio,
-        "cum_fcf_cr": round(cum_fcf, 2) if cum_fcf is not None else None,
-        "cum_pat_cr": round(cum_pat, 2),
-    }
+    from services.financial_statements_service import build_earnings_quality_stats
+    return build_earnings_quality_stats(rows)
 
 
 @retry(times=3, base_delay_seconds=2.0)

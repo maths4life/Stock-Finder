@@ -28,7 +28,6 @@ import {
 } from "@/shared/components/ui/select";
 import { Textarea } from "@/shared/components/ui/textarea";
 import { CompanySearchSelect } from "@/features/company/components/CompanySearchSelect";
-import { useAllCompanies } from "@/features/company/hooks/useCompanies";
 import {
   useCreatePipelineItem,
   useUpdatePipelineItem,
@@ -81,7 +80,6 @@ export function PipelineItemForm({
   itemId,
   stage,
 }: PipelineItemFormProps) {
-  const { data: companies = [] } = useAllCompanies();
   const createMutation = useCreatePipelineItem();
   const updateMutation = useUpdatePipelineItem();
   const isEditing = Boolean(item && itemId);

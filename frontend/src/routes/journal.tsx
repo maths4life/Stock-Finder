@@ -11,12 +11,9 @@ import {
   TrendingDown,
   Target,
   ShieldAlert,
-  Clock,
   Star,
   Compass,
-  ChevronRight,
   ArrowUpRight,
-  SlidersHorizontal,
   LayoutGrid,
   Columns2,
   Calendar,
@@ -24,9 +21,7 @@ import {
   Plus,
 } from "lucide-react";
 import { AppShell } from "@/shared/components/layout/AppShell";
-import { PageHeader } from "@/shared/components/common/PageHeader";
 import { ErrorState } from "@/shared/components/common/ErrorState";
-import { EmptyState } from "@/shared/components/common/EmptyState";
 import { Skeleton } from "@/shared/components/ui/skeleton";
 import { Button } from "@/shared/components/ui/button";
 import {
@@ -80,10 +75,6 @@ function formatDate(iso: string) {
     month: "short",
     year: "numeric",
   });
-}
-
-function daysAgo(iso: string): number {
-  return Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / (1000 * 60 * 60 * 24)));
 }
 
 type FilterTab = "all" | "due" | "high_conviction" | "target_set";
@@ -856,9 +847,6 @@ function Journal() {
                   {/* Top Header of Active Thesis */}
                   {(() => {
                     const c = companyBySymbol.get(activeEntry.symbol.toUpperCase());
-                    const isDue =
-                      activeEntry.reviewDueAt &&
-                      new Date(activeEntry.reviewDueAt).getTime() <= now;
 
                     // Actual P&L calculation: price then vs latest CMP
                     const basePrice = activeEntry.entryPrice || (c?.price && c.price > 0 ? c.price : null);

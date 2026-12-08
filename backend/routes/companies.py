@@ -4,13 +4,18 @@ from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Query
 
 from schemas.company import PaginatedCompanies, PeerComparisonItem
-from services.company_service import get_company_by_symbol, get_sector_peers
+from services.company_service import get_company_by_symbol, get_sector_peers, get_sectors
 from services.screener_service import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, screen_companies
 from services.technical_service import DEFAULT_RANGE, get_price_history
 
 logger = logging.getLogger("stock_finder")
 
 router = APIRouter()
+
+
+@router.get("/sectors", response_model=List[str])
+def sectors():
+    return get_sectors()
 
 
 @router.get("/companies", response_model=PaginatedCompanies)

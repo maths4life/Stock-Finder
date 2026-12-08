@@ -4,6 +4,7 @@ import {
   fetchCompanies,
   fetchCompany,
   fetchCompanyPrices,
+  fetchSectors,
   searchCompanies,
 } from "@/features/company/api/companies";
 import type { CompanyQueryParams, PriceRange } from "@/shared/api/types";
@@ -55,5 +56,13 @@ export function useCompanyPrices(symbol: string | undefined, range: PriceRange =
     queryFn: () => fetchCompanyPrices(symbol as string, range),
     enabled: Boolean(symbol),
     retry: false,
+  });
+}
+
+export function useSectors() {
+  return useQuery({
+    queryKey: queryKeys.companies.sectors,
+    queryFn: fetchSectors,
+    staleTime: 5 * 60 * 1000,
   });
 }

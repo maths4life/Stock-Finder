@@ -17,7 +17,7 @@ Two read paths:
     "Also include" — latest vs. previous reporting quarter, and the
     percentage-point change for each category.
 """
-from typing import List, Optional
+from contextlib import nullcontext
 
 from sqlalchemy import text
 
@@ -45,12 +45,13 @@ _LATEST_TWO_QUERY = text(
 )
 
 
-def get_shareholding_summary(symbol: str) -> dict:
+def get_shareholding_summary(symbol: str, conn=None) -> dict:
     """GET /company/{symbol}/shareholding (and the embedded
     Company.shareholdingSummary field). Diff (percentage-point change)
     computed here, never on the frontend."""
-    with engine.connect() as conn:
-        rows = conn.execute(_LATEST_TWO_QUERY, {"symbol": symbol.upper()}).mappings().all()
+    ctx = nullcontext(conn) if conn is not None else engine.connect()
+    with ctx as active_conn:
+        rows = active_conn.execute(_LATEST_TWO_QUERY, {"symbol": symbol.upper()}).mappings().all()
 
     latest = rows[0] if len(rows) > 0 else None
     previous = rows[1] if len(rows) > 1 else None

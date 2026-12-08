@@ -22,7 +22,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/shared/components/ui/collapsible";
-import { useAllCompanies, useCompanies } from "@/features/company/hooks/useCompanies";
+import { useCompanies, useSectors } from "@/features/company/hooks/useCompanies";
 import { fetchCompanies } from "@/features/company/api/companies";
 import { queryKeys } from "@/shared/hooks/queryKeys";
 import type { Company, CompanyQueryParams, RiskLevel } from "@/shared/api/types";
@@ -351,14 +351,11 @@ function Screener() {
   const [activePreset, setActivePreset] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
 
-  const { data: allCompanies } = useAllCompanies();
+  const { data: sectorList } = useSectors();
   const sectors = useMemo(() => {
-    if (!allCompanies || allCompanies.length === 0) return DEFAULT_SECTORS;
-    const dynamicSectors = Array.from(
-      new Set(allCompanies.map((c) => c.sector).filter(Boolean)),
-    );
-    return ["All", ...dynamicSectors.sort()];
-  }, [allCompanies]);
+    if (!sectorList || sectorList.length === 0) return DEFAULT_SECTORS;
+    return ["All", ...sectorList];
+  }, [sectorList]);
 
   const query = useCompanies(toQueryParams(applied, page));
   const results = query.data?.items ?? [];

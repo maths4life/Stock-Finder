@@ -103,21 +103,14 @@ export type PivotLevels = {
 
 export type ComparisonRow = {
   metric: string;
-  current: number | null;
-  previous: number | null;
-  diff: number | null;
-  growthPct: number | null;
+  values: (number | null)[];
 };
 
 /** Research page's Quarterly/Annual Financial Comparison tables.
- * `currentLabel`/`previousLabel` are the real period labels the backend
- * found (or null when that period doesn't exist for this company) — do
- * not hardcode "Current Quarter"/"Previous Quarter" as column headers,
- * use these. Diff/Growth% are computed server-side, not here — see
- * backend/services/fundamental_service.py. */
+ * `labels` holds up to the last 4 period labels returned by the backend
+ * (newest first), and each row's `values` lines up with `labels`. */
 export type ComparisonTable = {
-  currentLabel: string | null;
-  previousLabel: string | null;
+  labels: string[];
   rows: ComparisonRow[];
 };
 

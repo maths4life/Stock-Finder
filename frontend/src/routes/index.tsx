@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { ChevronDown, TrendingUp, TrendingDown, ArrowUpRight, Radio } from "lucide-react";
 import { createFileRoute } from "@tanstack/react-router";
@@ -55,6 +55,16 @@ function formatToday() {
 
 function Discover() {
   const groupsQuery = useDiscoverGroups();
+  const allGroupSymbols = useMemo(
+    () => Array.from(new Set((groupsQuery.data ?? []).flatMap((g) => g.symbols))),
+    [groupsQuery.data],
+  );
+  const { data: groupCompanies = [], isPending: groupCompaniesPending } =
+    useCompaniesForSymbols(allGroupSymbols);
+  const companiesBySymbol = useMemo(
+    () => new Map(groupCompanies.map((c) => [c.symbol.toUpperCase(), c])),
+    [groupCompanies],
+  );
 
   return (
     <AppShell>
@@ -83,7 +93,13 @@ function Discover() {
               />
             )}
             {groupsQuery.data?.map((group, gi) => (
-              <DiscoverGroupSection key={group.id} group={group} index={gi} />
+              <DiscoverGroupSection
+                key={group.id}
+                group={group}
+                index={gi}
+                companiesBySymbol={companiesBySymbol}
+                isPending={groupCompaniesPending}
+              />
             ))}
           </div>
 
@@ -103,8 +119,20 @@ function Discover() {
 // Feed section
 // ─────────────────────────────────────────────────────────────────────────────
 
-function DiscoverGroupSection({ group, index }: { group: DiscoverGroup; index: number }) {
-  const { data: companies = [], isPending } = useCompaniesForSymbols(group.symbols);
+function DiscoverGroupSection({
+  group,
+  index,
+  companiesBySymbol,
+  isPending,
+}: {
+  group: DiscoverGroup;
+  index: number;
+  companiesBySymbol: Map<string, Company>;
+  isPending: boolean;
+}) {
+  const companies = group.symbols
+    .map((s) => companiesBySymbol.get(s.toUpperCase()))
+    .filter((c): c is Company => Boolean(c));
 
   return (
     <section className="animate-fade-up" style={{ animationDelay: `${index * 80}ms` }}>
