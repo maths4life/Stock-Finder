@@ -314,13 +314,36 @@ def main():
              "reset, or if you suspect the stored history is bad).",
     )
     parser.add_argument("--workers", type=int, default=4, help="Concurrent fetch workers (default 4)")
+    parser.add_argument(
+        "--start-from",
+        type=str,
+        default=None,
+        help="Optional 1-based universe index (e.g. 450) or symbol (e.g. VIJAYA) to resume from",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Only process the first N universe companies (smoke test)")
     args = parser.parse_args()
 
     engine = get_engine()
     ensure_company_rows(engine)
 
-    universe = UNIVERSE[: args.limit] if args.limit else UNIVERSE
+    start_idx = 0
+    if args.start_from:
+        raw_start = args.start_from.strip()
+        if raw_start.isdigit():
+            start_idx = max(0, int(raw_start) - 1)
+        else:
+            target_sym = raw_start.upper()
+            match_idx = next((i for i, c in enumerate(UNIVERSE) if c["symbol"].upper() == target_sym), None)
+            if match_idx is None:
+                raise ValueError(f"--start-from symbol '{raw_start}' not found in universe")
+            start_idx = match_idx
+
+    universe = UNIVERSE[start_idx:]
+    if args.limit:
+        universe = universe[: args.limit]
+    if start_idx > 0:
+        first_sym = universe[0]["symbol"] if universe else "END"
+        print(f"Resuming from universe #{start_idx + 1} ({first_sym}), {len(universe)} company(ies) remaining.", flush=True)
     symbols = [c["symbol"] for c in universe]
     existing_ranges = get_price_date_ranges(engine, symbols)
     date_ranges = {} if args.full_refetch else existing_ranges
@@ -412,7 +435,10 @@ def main():
     for b_idx, (batch_start, items) in enumerate(batches, 1):
         tickers = [c["yahoo_ticker"] for c, _, _ in items]
         mode_label = f"start={batch_start}" if batch_start is not None else "period=max"
-        print(f"[batch {b_idx}/{len(batches)}] fetching {len(items)} tickers ({mode_label})...", flush=True)
+        print(
+            f"[batch {b_idx}/{len(batches)}] fetching {len(items)} tickers ({items[0][0]['symbol']}..{items[-1][0]['symbol']}, {mode_label})...",
+            flush=True,
+        )
 
         batch_results: dict[str, pd.DataFrame | None] = {}
         batch_failed: set[str] = set()

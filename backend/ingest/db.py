@@ -19,9 +19,10 @@ def get_engine():
 
 
 @retry(times=4, base_delay_seconds=2.0)
-def _exec_upsert_chunk(engine, sql_str: str, params: dict) -> None:
+def _exec_upsert_tx(engine, statements: list[tuple[str, dict]]) -> None:
     with engine.begin() as conn:
-        conn.execute(text(sql_str), params)
+        for sql_str, params in statements:
+            conn.execute(text(sql_str), params)
 
 
 def multi_row_upsert(
@@ -33,12 +34,13 @@ def multi_row_upsert(
     update_cols: Sequence[str],
     extra_update_sets: Sequence[str] = (),
     chunk_size: int = 100,
+    tx_chunks: int = 16,
 ) -> None:
     """Execute portable multi-row INSERT ... ON CONFLICT DO UPDATE batches.
 
     Capping bind parameters under 900 per statement avoids SQLite's 999
-    variable limit while turning hundreds of single-row Turso HTTP round-trips
-    into a handful of fast batched requests.
+    variable limit while grouping up to `tx_chunks` statements per DB
+    transaction eliminates repeated remote TLS/stream handshakes and commits.
     """
     row_list = list(rows)
     if not row_list:
@@ -59,6 +61,7 @@ def multi_row_upsert(
     set_parts.extend(extra_update_sets)
     set_clause = ", ".join(set_parts)
 
+    statements: list[tuple[str, dict]] = []
     for start in range(0, len(row_list), max_rows):
         batch = row_list[start : start + max_rows]
         value_tuples = []
@@ -75,5 +78,16 @@ def multi_row_upsert(
             f"insert into {table} ({col_list}) values {', '.join(value_tuples)} "
             f"on conflict ({conflict_list}) do update set {set_clause}"
         )
-        _exec_upsert_chunk(engine, sql_str, params)
+        statements.append((sql_str, params))
+
+    step = max(1, tx_chunks)
+    for idx in range(0, len(statements), step):
+        group = statements[idx : idx + step]
+        try:
+            _exec_upsert_tx(engine, group)
+        except Exception:
+            if len(group) == 1:
+                raise
+            for single in group:
+                _exec_upsert_tx(engine, [single])
 

@@ -21,6 +21,11 @@ on:
         required: false
         default: false
         type: boolean
+      start_from:
+        description: "Optional 1-based number or symbol to resume from (e.g. 450 or VIJAYA)"
+        required: false
+        default: ""
+        type: string
 
   push:
     branches:
@@ -58,9 +63,16 @@ jobs:
 
       - name: Fetch prices
         working-directory: backend
+        env:
+          FULL_REFETCH: ${{ inputs.full_refetch }}
+          START_FROM: ${{ inputs.start_from }}
         run: |
-          if [ "${{ inputs.full_refetch }}" = "true" ]; then
+          if [ "$FULL_REFETCH" = "true" ] && [ -n "$START_FROM" ]; then
+            python -m ingest.fetch_prices --full-refetch --start-from "$START_FROM"
+          elif [ "$FULL_REFETCH" = "true" ]; then
             python -m ingest.fetch_prices --full-refetch
+          elif [ -n "$START_FROM" ]; then
+            python -m ingest.fetch_prices --start-from "$START_FROM"
           else
             python -m ingest.fetch_prices
           fi
